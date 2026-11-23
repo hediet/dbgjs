@@ -13,8 +13,9 @@ VS Code settings and launch configurations from `jsdbg` to `dbgjs`.
 There are no old-name aliases.
 
 The per-user service directory is `%LOCALAPPDATA%\dbgjs` on Windows,
-`$XDG_RUNTIME_DIR/dbgjs` or `$HOME/.cache/dbgjs` on Unix. Default endpoints
-live in `services/<contract-fingerprint>/service.json` below this directory.
+`$XDG_RUNTIME_DIR/dbgjs` or `$HOME/.cache/dbgjs` on Unix. Default endpoint files
+live in `services/<contract-fingerprint>/endpoint.json` below this directory
+(builds before the LinkRPC endpoint migration wrote `service.json` there).
 The SHA-256 fingerprint covers every application interface ID and schema hash,
 including the stable `dev.dbgjs.discovery.v1` metadata interface. Registration
 order, binary version, and build commit do not affect it. TypeScript receives
@@ -25,10 +26,13 @@ the Rust-computed fingerprint through contract generation.
 validate the expected contract; an incompatible service is never automatically
 shut down or replaced.
 
-`dbgjs [--json] service list` enumerates the default registry, the legacy
-unversioned endpoint, and `DBGJS_SERVICE_STATE` when set. It authenticates
+`dbgjs [--json] service list` enumerates the default registry (current
+`endpoint.json` and older `service.json` records), the legacy unversioned
+endpoint, and `DBGJS_SERVICE_STATE` when set. It authenticates
 bounded discovery probes and reports running, stale, unreachable, or invalid
-records. Output includes compatibility, PID, build version, and contracts, but
+records. Services of older builds, which expect a token preamble instead of the
+`hubrpc::initialize` handshake, are still probed and listed but reported as not
+compatible. Output includes compatibility, PID, build version, and contracts, but
 never authentication tokens. Arbitrary custom endpoints are not globally
 discoverable; `dbgjs-service --list --state-file <path>` includes a supplied one.
 
@@ -41,10 +45,47 @@ startup rather than being treated as proof that no service exists.
 The CLI's `dbgjs service start` explicitly ensures its contract-scoped service;
 ordinary debugger commands continue to ensure that service as needed.
 
-Default persistent debugger state remains at `service.contexts.json` in the
-per-user directory; custom endpoints retain their adjacent contexts file.
-Persistent-state formats, migration, and concurrent-writer semantics are not
-changed by service discovery. The `--stdio` service remains isolated.
+Persistent debugger state lives next to the service's endpoint file:
+`services/<contract-fingerprint>/endpoint.contexts.json` for the default daemon,
+so services of different builds never write the same file. When that file does
+not exist yet, it is seeded once from the shared `service.contexts.json` that
+older builds used. Custom endpoints keep their adjacent contexts file. The
+`--stdio` service remains isolated.
+
+## Service endpoints
+
+`dbgjs-service --endpoint <uri>` (default `LINKRPC_ENDPOINT`) serves one
+process-wide debugger service, shared by every peer, on a LinkRPC endpoint:
+
+| Endpoint | Behavior |
+| --- | --- |
+| `stdio:` | stdin/stdout; `--stdio` is an alias with isolated temporary state |
+| `unix:/path`, `npipe://./pipe/name`, `ws://host:port/path` | dial a hub and claim its granted namespace (`--hub` is an alias for `LINKRPC_ENDPOINT`) |
+| `listen:unix:/path.sock`, `listen:npipe://./pipe/name`, `listen:ws://host:port/path` | accept peers that present the token from `LINKRPC_TOKEN` or `?token=` in the `hubrpc::initialize` handshake |
+
+The service is mounted at the root, under a hub's granted namespace, and under
+`--service-id` (for a hub: a descendant of the grant to claim instead).
+
+The local daemon is the `listen:` case: the CLI and the VS Code extension
+start `dbgjs-service --endpoint listen:npipe://./pipe/dbgjs-<fingerprint>-<random>`
+(Windows) or `listen:unix:<private dir>/service.sock` with a random token in
+`LINKRPC_TOKEN`, never on the command line. The service removes the token from
+its environment before it launches anything, and records the dialable URI and
+the token in its owner-only endpoint file.
+
+To reach a service on another machine without a hub, listen on WebSocket there
+and dial it from the CLI:
+
+```sh
+# on host H
+LINKRPC_TOKEN=<random secret> dbgjs-service --endpoint listen:ws://0.0.0.0:7420
+# on another machine
+dbgjs --service-endpoint "ws://H:7420?token=<random secret>" process list
+```
+
+The token grants code execution on H. Plain `ws:` sends it and all traffic
+unencrypted, so use it only on loopback, a private network, or behind a
+trusted TLS-terminating proxy.
 
 ## Remote services
 
@@ -63,10 +104,13 @@ the recorded service of the selected context, then the local daemon.
 replaces the service id of the resolved endpoint. Local path contexts are still
 found by asking the local daemon; deleting a context drops its record.
 
-The endpoint uses LinkRPC endpoint URI syntax. Until Rust LinkRPC signs calls,
-reach a hub with `forwardChecking` through the LinkRPC CLI's proxy. It signs
-nothing by default; `--sign-as` makes it re-sign the CLI's calls with the
-LinkRPC Hub identity (or `--sign-as <principal>` for another one):
+The endpoint uses LinkRPC endpoint URI syntax; a token goes into `?token=` or
+`LINKRPC_TOKEN`. The selection file (`service.selection.json`) records context
+services without tokens; tokens of `?token=` URIs are kept in the owner-only
+`service.selection.tokens.json` next to it, keyed by endpoint. Until Rust
+LinkRPC signs calls, reach a hub with `forwardChecking` through the LinkRPC
+CLI's proxy. It signs nothing by default; `--sign-as` makes it re-sign the CLI's
+calls with the LinkRPC Hub identity (or `--sign-as <principal>` for another one):
 
 ```sh
 dbgjs context create :tablet "Tablet" --set \

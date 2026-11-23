@@ -289,6 +289,25 @@ after the live runtime has gone.
 
 {{example:disconnect,offline-coverage}}
 
+## Debug another machine
+
+`dbgjs-service --endpoint <uri>` serves the debugger on any LinkRPC endpoint:
+`stdio:`, a hub to dial (`unix:`, `npipe://`, `ws://`; `--hub` dials
+`LINKRPC_ENDPOINT`), or a listener (`listen:unix:/path.sock`,
+`listen:npipe://./pipe/name`, `listen:ws://host:port`) that requires the token
+from `LINKRPC_TOKEN`. To drive host H directly:
+
+```sh
+# on H
+LINKRPC_TOKEN=<random secret> dbgjs-service --endpoint listen:ws://0.0.0.0:7420
+# elsewhere
+dbgjs --service-endpoint "ws://H:7420?token=<random secret>" process list
+```
+
+The token grants code execution on H. Plain `ws:` is unencrypted: use it only
+on loopback, a private network, or behind TLS termination. See
+[remote services](docs/architecture/cli-design.md#remote-services).
+
 ## Walkthroughs and documentation
 
 - [Investigate typing in desktop VS Code](docs/walkthroughs/vscode.md)

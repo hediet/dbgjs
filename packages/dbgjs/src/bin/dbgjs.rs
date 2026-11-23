@@ -7715,6 +7715,10 @@ fn usage() -> &'static str {
   DBGJS_SERVICE_ENDPOINT/DBGJS_SERVICE_ID override this. Commands that accept --context (and
   --connection/--target) also accept it before the command name. `process list --context <id>`
   lists the processes of the machine running that context's service.
+  To reach a service on host H directly, run `dbgjs-service --endpoint listen:ws://0.0.0.0:<port>`
+  there with a secret in LINKRPC_TOKEN, then use `--service-endpoint \"ws://H:<port>?token=<secret>\"`.
+  The token grants code execution on H; use plain ws: only on loopback, a private network, or
+  behind TLS termination. Saved contexts keep such tokens in a private file, not in the selection.
 
 commands:
   dbgjs --version | -V | version
