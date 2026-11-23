@@ -4,8 +4,8 @@ default-members = ["packages/dbgjs"]
 resolver = "3"
 
 [workspace.dependencies]
-linkrpc = "=0.3.0-next.20261022.5"
-linkrpc-tokio = "=0.3.0-next.20261022.5"
+linkrpc = "=0.3.0-next.20261120.2"
+linkrpc-tokio = "=0.3.0-next.20261120.2"
 
 [profile.dev]
 debug = 1

@@ -1374,9 +1374,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "linkrpc"
-version = "0.3.0-next.20261022.5"
+version = "0.3.0-next.20261120.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87f4c8d689fbd597c142eb3b8282e6235e76ecb74383f6ac8a3986838279a505"
+checksum = "c08ce2e7fb6100b9816766881c3831ba812403ca8f88ebf4ed18859211bf0e7e"
 dependencies = [
  "async-trait",
  "futures",
@@ -1395,9 +1395,9 @@ dependencies = [
 
 [[package]]
 name = "linkrpc-macros"
-version = "0.3.0-next.20261022.5"
+version = "0.3.0-next.20261120.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c84d4a881ee106a70137dfc176f61247861001a5b1e857baaf69aebe70ead762"
+checksum = "cd83d7fcaa3b1ea8e94aa0bf101ee1b29a45001846b710b4c48956acfd107da1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1407,18 +1407,20 @@ dependencies = [
 
 [[package]]
 name = "linkrpc-tokio"
-version = "0.3.0-next.20261022.5"
+version = "0.3.0-next.20261120.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "442841d86965827433de579a5568d671e1ccf3bc0f00a0690695eb943cbaa48c"
+checksum = "ef789df13d0dfde64ee8bd81470696d631ab814fac0ac43874d4434c5f14f174"
 dependencies = [
  "async-trait",
  "futures-util",
+ "getrandom 0.3.4",
  "linkrpc",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tokio-tungstenite 0.29.0",
+ "url",
 ]
 
 [[package]]
