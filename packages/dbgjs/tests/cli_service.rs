@@ -10,7 +10,7 @@ use serde_json::Value;
 use sourcemap::SourceMapBuilder;
 
 use dbgjs::connection::transport::local_rpc::{
-    LocalTransportEndpoint, persistent_state_file, read_endpoint, startup_error_file,
+    LocalServiceAddress, persistent_state_file, read_endpoint, startup_error_file,
 };
 
 #[test]
@@ -1684,17 +1684,14 @@ fn cli_spawns_service_and_manages_shared_context_state() {
     );
     assert_eq!(created["id"], "shop");
     assert_eq!(created["revision"], 1);
-    let endpoint = read_endpoint(&state_file).unwrap();
-    #[cfg(windows)]
-    assert!(matches!(
-        endpoint.transport,
-        LocalTransportEndpoint::NamedPipe { .. }
-    ));
-    #[cfg(unix)]
-    assert!(matches!(
-        endpoint.transport,
-        LocalTransportEndpoint::UnixSocket { .. }
-    ));
+    let LocalServiceAddress::Endpoint { endpoint } = read_endpoint(&state_file).unwrap().address
+    else {
+        panic!("the local daemon must record an endpoint URI");
+    };
+    assert!(
+        endpoint.starts_with(if cfg!(windows) { "npipe://./pipe/dbgjs-" } else { "unix:" }),
+        "{endpoint}"
+    );
 
     run_json(
         &cli,
@@ -1777,7 +1774,7 @@ fn cli_spawns_service_and_manages_shared_context_state() {
         &current_view.2,
     );
     let current_view = String::from_utf8(current_view.1).unwrap();
-    assert!(current_view.contains("dbgjs daemon view — context shop"));
+    assert!(current_view.contains("dbgjs daemon view â€” context shop"));
     assert!(current_view.contains("Connection browser disconnected"));
     assert!(current_view.contains("Connection server disconnected"));
 
@@ -1797,7 +1794,7 @@ fn cli_spawns_service_and_manages_shared_context_state() {
     assert!(
         String::from_utf8(all_view.1)
             .unwrap()
-            .contains("dbgjs daemon view — all contexts")
+            .contains("dbgjs daemon view â€” all contexts")
     );
 
     let conflicting_scope = run_human_in(
@@ -3798,7 +3795,7 @@ fn escaped_prefix(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
     let prefix = chars.by_ref().take(max_chars).collect::<String>();
     let truncated = if chars.next().is_some() {
-        format!("{prefix}…")
+        format!("{prefix}â€¦")
     } else {
         prefix
     };

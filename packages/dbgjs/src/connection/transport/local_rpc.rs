@@ -1,3 +1,9 @@
+//! How the debugger service is served and reached. One LinkRPC endpoint URI decides whether
+//! `dbgjs-service` serves over stdio (`stdio:`), dials a hub (`unix:`, `npipe://`, `ws://`, Ã¢â‚¬Â¦),
+//! or accepts peers (`listen:unix:Ã¢â‚¬Â¦`, `listen:npipe://Ã¢â‚¬Â¦`, `listen:ws://Ã¢â‚¬Â¦`). The CLI reaches every
+//! service the same way, through an endpoint URI plus an optional service id; the local daemon is
+//! a `listen:` service whose URI and token are recorded in a private endpoint file.
+
 use std::env;
 use std::fs;
 use std::fs::OpenOptions;
@@ -9,21 +15,23 @@ use std::time::{Duration, Instant};
 
 use atomic_write_file::AtomicWriteFile;
 use fs2::FileExt;
-use linkrpc::prelude::{
-    CallCtx, DirectoryListParams, DirectoryServiceClient, LinkRpcConnection, MessageTransport,
+use linkrpc::prelude::{CallCtx, DirectoryListParams, DirectoryServiceClient, LinkRpcConnection};
+use linkrpc_tokio::{
+    BoxError, ConnectError, ConnectOptions, EndpointOptions, ParticipantContext,
+    ParticipantOptions, RegistrationMode, RetryOptions, StartedEndpoint, connect_to_hub,
+    host_participant,
 };
-use linkrpc_tokio::ndjson::{NdjsonTransport, Preamble};
-use linkrpc_tokio::{connect_to_hub, ConnectOptions, RetryOptions};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-use crate::service::debugger_service::DebuggerService;
 use crate::api::service_api::{self, DbgServiceClient, ServiceApi};
+use crate::service::debugger_service::DebuggerService;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LINKRPC_ENDPOINT_ENV: &str = "LINKRPC_ENDPOINT";
+pub const LINKRPC_TOKEN_ENV: &str = "LINKRPC_TOKEN";
 
 /// Where the CLI finds the debugger service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +50,9 @@ pub struct RemoteServiceEndpoint {
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
+    /// The token to dial with when `endpoint` carries none. Never serialized with the endpoint.
+    #[serde(skip)]
+    pub token: Option<String>,
 }
 
 impl ServiceTarget {
@@ -65,459 +76,58 @@ impl ServiceTarget {
 pub async fn connect_remote(
     remote: &RemoteServiceEndpoint,
 ) -> Result<DbgServiceClient, LocalRpcError> {
-    let connection = connect_to_hub(ConnectOptions {
-        endpoint: Some(remote.endpoint.clone()),
-        ..ConnectOptions::default()
-    })
+    connect_endpoint(
+        &remote.endpoint,
+        remote.token.clone(),
+        remote.service_id.as_deref().unwrap_or_default(),
+    )
     .await
-    .map_err(|error| LocalRpcError::RemoteConnect(error.to_string()))?;
+}
+
+/// Dial `endpoint` and address the debugger service under `service_id` (root when empty),
+/// after checking that it exposes this build's interfaces.
+async fn connect_endpoint(
+    endpoint: &str,
+    token: Option<String>,
+    service_id: &str,
+) -> Result<DbgServiceClient, LocalRpcError> {
+    let connection = open_connection(endpoint, token).await?;
     let run = connection.clone();
     tokio::spawn(async move { run.run().await });
-    let service_id = remote.service_id.clone().unwrap_or_default();
     validate_interfaces(&DirectoryServiceClient::with_service(
         connection.clone(),
-        service_id.clone(),
+        service_id.to_owned(),
     ))
     .await?;
-    Ok(DbgServiceClient::with_service(connection, &service_id))
+    Ok(DbgServiceClient::with_service(connection, service_id))
 }
 
-pub async fn serve_stdio(service_id: Option<String>) -> Result<(), LocalRpcError> {
-    let state_directory = tempfile::Builder::new().prefix("dbgjs-stdio-").tempdir()?;
-    let (shutdown_sender, mut shutdown_receiver) = watch::channel(false);
-    let service = Arc::new(DebuggerService::load(
-        shutdown_sender,
-        state_directory.path().join("contexts.json"),
-    )?);
-    service.supervise_idle_connections();
-    let connection = service_connection(
-        NdjsonTransport::new(tokio::io::stdin(), tokio::io::stdout()),
-        service.clone(),
-        service_id.as_deref(),
-    )?;
-    tokio::select! {
-        () = connection.run() => {},
-        result = shutdown_receiver.wait_for(|shutdown| *shutdown) => {
-            result.map_err(|error| LocalRpcError::Rpc(error.to_string()))?;
-        },
-    }
-    if !*shutdown_receiver.borrow() {
-        service
-            .shutdown(&CallCtx::default())
-            .await
-            .map_err(|error| LocalRpcError::Rpc(format!("{error:?}")))?;
-        shutdown_receiver
-            .wait_for(|shutdown| *shutdown)
-            .await
-            .map_err(|error| LocalRpcError::Rpc(error.to_string()))?;
-    }
-    drop(connection);
-    drop(service);
-    state_directory.close()?;
-    Ok(())
-}
-
-const GRANTED_SERVICE_ID_INTERFACE: &str = "hubGrantedServiceId";
-
-/// Serve as a participant of the hub named by `LINKRPC_ENDPOINT` / `LINKRPC_TOKEN` (as a hub
-/// daemon passes to its services). The service is mounted under `service_id`, or else under the
-/// namespace the hub granted this connection, and claimed there so the hub routes it here.
-/// Contexts persist in `state_file`'s contexts file.
-pub async fn serve_hub(
-    service_id: Option<String>,
-    state_file: &Path,
-) -> Result<(), LocalRpcError> {
-    let (shutdown_sender, mut shutdown_receiver) = watch::channel(false);
-    let service = Arc::new(DebuggerService::load(
-        shutdown_sender,
-        persistent_state_file(state_file),
-    )?);
-    service.supervise_idle_connections();
-    let connection = connect_env_endpoint_with_retry().await?;
-    let run = connection.clone();
-    let running = tokio::spawn(async move { run.run().await });
-    let service_id = match service_id {
-        Some(service_id) => service_id,
-        None => granted_namespace(&connection).await?,
-    };
-    register_service(&connection, service.clone(), Some(&service_id))?;
-    connection
-        .call_member(
-            None,
-            GRANTED_SERVICE_ID_INTERFACE,
-            "register",
-            json!({ "serviceId": service_id }),
-        )
-        .await
-        .map_err(|error| LocalRpcError::Rpc(format!("claim '{service_id}': {error:?}")))?;
-    eprintln!("dbgjs-service: serving '{service_id}' on the hub");
-    tokio::select! {
-        _ = running => {},
-        _ = shutdown_receiver.wait_for(|shutdown| *shutdown) => {},
-    }
-    Ok(())
-}
-
-async fn connect_env_endpoint_with_retry() -> Result<LinkRpcConnection, LocalRpcError> {
-    let retry = RetryOptions::default();
-    let mut attempt = 1;
-    loop {
-        match connect_to_hub(ConnectOptions::default()).await {
-            Ok(connection) => return Ok(connection),
-            Err(error) if attempt >= retry.attempts => {
-                return Err(LocalRpcError::RemoteConnect(error.to_string()));
-            }
-            Err(_) => {
-                attempt += 1;
-                sleep(retry.delay).await;
-            }
-        }
-    }
-}
-
-async fn granted_namespace(connection: &LinkRpcConnection) -> Result<String, LocalRpcError> {
-    let granted = connection
-        .call_member(None, GRANTED_SERVICE_ID_INTERFACE, "get", json!({}))
-        .await
-        .map_err(|error| LocalRpcError::Rpc(format!("{error:?}")))?;
-    granted
-        .get("grantedServiceIdNamespace")
-        .and_then(serde_json::Value::as_str)
-        .filter(|namespace| !namespace.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            LocalRpcError::Rpc(
-                "the hub granted no service id namespace; pass --service-id".to_owned(),
-            )
-        })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalServiceEndpoint {
-    pub process_id: u32,
-    pub transport: LocalTransportEndpoint,
-    pub token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<service_api::ServiceDescription>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum LocalTransportEndpoint {
-    NamedPipe { pipe_name: String },
-    UnixSocket { path: PathBuf },
-}
-
-pub fn default_state_file() -> PathBuf {
-    if let Some(path) = env::var_os("DBGJS_SERVICE_STATE") {
-        return PathBuf::from(path);
-    }
-    default_service_directory()
-        .join("services")
-        .join(service_api::service_description().contract_fingerprint)
-        .join("service.json")
-}
-
-pub fn default_service_directory() -> PathBuf {
-    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data)
-            .join("dbgjs");
-    }
-    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime_dir)
-            .join("dbgjs");
-    }
-    if let Some(home) = env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".cache")
-            .join("dbgjs");
-    }
-    env::temp_dir()
-        .join(format!("dbgjs-{}", std::process::id()))
-}
-
-pub fn persistent_state_file(endpoint_file: &Path) -> PathBuf {
-    persistent_endpoint_file(endpoint_file).with_extension("contexts.json")
-}
-
-pub fn selection_state_file(endpoint_file: &Path) -> PathBuf {
-    persistent_endpoint_file(endpoint_file).with_extension("selection.json")
-}
-
-/// The hub participant's state file. Unlike the local endpoint, it is shared by all contracts.
-pub fn default_hub_state_file() -> PathBuf {
-    persistent_endpoint_file(&default_state_file()).with_extension("hub.json")
-}
-
-fn persistent_endpoint_file(endpoint_file: &Path) -> PathBuf {
-    if env::var_os("DBGJS_SERVICE_STATE").is_none() && endpoint_file == default_state_file() {
-        default_service_directory().join("service.json")
-    } else {
-        endpoint_file.to_owned()
-    }
-}
-
-pub fn startup_error_file(endpoint_file: &Path) -> PathBuf {
-    endpoint_file.with_extension("startup-error.txt")
-}
-
-pub fn write_startup_error(endpoint_file: &Path, message: &str) -> Result<(), LocalRpcError> {
-    let path = startup_error_file(endpoint_file);
-    if let Some(parent) = path.parent() {
-        ensure_private_directory(parent)?;
-    }
-    let mut file = AtomicWriteFile::open(&path)?;
-    file.write_all(message.as_bytes())?;
-    file.commit()?;
-    restrict_private_file(&path)?;
-    Ok(())
-}
-
-pub async fn serve_local(
-    state_file: &Path,
-    shutdown_sender: watch::Sender<bool>,
-    shutdown_receiver: watch::Receiver<bool>,
-) -> Result<(), LocalRpcError> {
-    #[cfg(windows)]
-    {
-        serve_named_pipe(state_file, shutdown_sender, shutdown_receiver).await
-    }
-    #[cfg(unix)]
-    {
-        serve_unix_socket(state_file, shutdown_sender, shutdown_receiver).await
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (state_file, shutdown_sender, shutdown_receiver);
-        Err(LocalRpcError::UnsupportedPlatform)
-    }
-}
-
-#[cfg(windows)]
-async fn serve_named_pipe(
-    state_file: &Path,
-    shutdown_sender: watch::Sender<bool>,
-    mut shutdown_receiver: watch::Receiver<bool>,
-) -> Result<(), LocalRpcError> {
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-
-    fn create_server(name: &str, first: bool) -> std::io::Result<NamedPipeServer> {
-        ServerOptions::new()
-            .first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .create(name)
-    }
-
-    let service = Arc::new(DebuggerService::load(
-        shutdown_sender,
-        persistent_state_file(state_file),
-    )?);
-    service.supervise_idle_connections();
-    let token = random_token()?;
-    let pipe_id = random_token()?;
-    let pipe_name = format!(r"\\.\pipe\dbgjs-{}", &pipe_id[..32]);
-    let mut server = create_server(&pipe_name, true)?;
-    let endpoint = LocalServiceEndpoint {
-        process_id: std::process::id(),
-        transport: LocalTransportEndpoint::NamedPipe {
-            pipe_name: pipe_name.clone(),
-        },
-        token,
-        description: Some(service_api::service_description()),
-    };
-    write_endpoint(state_file, &endpoint)?;
-
-    loop {
-        let accepted = tokio::select! {
-            result = server.connect() => Some(result),
-            changed = shutdown_receiver.changed() => {
-                if changed.is_err() || *shutdown_receiver.borrow() {
-                    None
-                } else {
-                    continue;
-                }
-            }
-        };
-        let Some(accepted) = accepted else {
-            break;
-        };
-        accepted?;
-        let connected = server;
-        server = create_server(&pipe_name, false)?;
-        let service = service.clone();
-        let token = endpoint.token.clone();
-        tokio::spawn(async move {
-            let _ = serve_peer(connected, &token, service).await;
-        });
-    }
-
-    remove_endpoint_if_owned(state_file, &endpoint);
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn serve_unix_socket(
-    state_file: &Path,
-    shutdown_sender: watch::Sender<bool>,
-    mut shutdown_receiver: watch::Receiver<bool>,
-) -> Result<(), LocalRpcError> {
-    let service = Arc::new(DebuggerService::load(
-        shutdown_sender,
-        persistent_state_file(state_file),
-    )?);
-    service.supervise_idle_connections();
-    let token = random_token()?;
-    let socket_path = unix_socket_path()?;
-    if let Some(parent) = socket_path.parent() {
-        ensure_private_directory(parent)?;
-    }
-    let listener = tokio::net::UnixListener::bind(&socket_path)?;
-    restrict_private_file(&socket_path)?;
-    let endpoint = LocalServiceEndpoint {
-        process_id: std::process::id(),
-        transport: LocalTransportEndpoint::UnixSocket {
-            path: socket_path.clone(),
-        },
-        token,
-        description: Some(service_api::service_description()),
-    };
-    write_endpoint(state_file, &endpoint)?;
-
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                let service = service.clone();
-                let token = endpoint.token.clone();
-                tokio::spawn(async move {
-                    let _ = serve_peer(stream, &token, service).await;
-                });
-            }
-            changed = shutdown_receiver.changed() => {
-                if changed.is_err() || *shutdown_receiver.borrow() {
-                    break;
-                }
-            }
-        }
-    }
-
-    remove_endpoint_if_owned(state_file, &endpoint);
-    let socket_directory = socket_path.parent().map(Path::to_owned);
-    let _ = fs::remove_file(socket_path);
-    if let Some(socket_directory) = socket_directory {
-        let _ = fs::remove_dir(socket_directory);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn unix_socket_path() -> Result<PathBuf, LocalRpcError> {
-    use std::os::unix::ffi::OsStrExt;
-
-    const CONSERVATIVE_SUN_PATH_LIMIT: usize = 100;
-    let token = random_token()?;
-    let directory_name = format!("dbgjs-{}", &token[..16]);
-    let candidates = [
-        env::temp_dir().join(&directory_name).join("service.sock"),
-        Path::new("/tmp").join(directory_name).join("service.sock"),
-    ];
-    candidates
-        .into_iter()
-        .find(|path| path.as_os_str().as_bytes().len() < CONSERVATIVE_SUN_PATH_LIMIT)
-        .ok_or(LocalRpcError::UnixSocketPathTooLong)
-}
-
-pub async fn connect_endpoint(
-    endpoint: &LocalServiceEndpoint,
-) -> Result<DbgServiceClient, LocalRpcError> {
-    connect_endpoint_with_validation(endpoint, true).await
-}
-
-async fn connect_endpoint_with_validation(
-    endpoint: &LocalServiceEndpoint,
-    validate_interface: bool,
-) -> Result<DbgServiceClient, LocalRpcError> {
-    connect_connection(open_endpoint_connection(endpoint).await?, validate_interface).await
-}
-
-pub(super) async fn open_endpoint_connection(
-    endpoint: &LocalServiceEndpoint,
+/// Open an unstarted connection, retrying while a named pipe has no free instance.
+pub(super) async fn open_connection(
+    endpoint: &str,
+    token: Option<String>,
 ) -> Result<LinkRpcConnection, LocalRpcError> {
-    match &endpoint.transport {
-        #[cfg(windows)]
-        LocalTransportEndpoint::NamedPipe { pipe_name } => {
-            let stream = open_named_pipe(pipe_name).await?;
-            stream_connection(stream, &endpoint.token).await
-        }
-        #[cfg(unix)]
-        LocalTransportEndpoint::UnixSocket { path } => {
-            let stream = tokio::net::UnixStream::connect(path).await?;
-            stream_connection(stream, &endpoint.token).await
-        }
-        _ => Err(LocalRpcError::UnsupportedTransport(
-            endpoint.transport.clone(),
-        )),
-    }
-}
-
-#[cfg(windows)]
-async fn open_named_pipe(
-    pipe_name: &str,
-) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, std::io::Error> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-
     const ERROR_PIPE_BUSY: i32 = 231;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        match ClientOptions::new().open(pipe_name) {
-            Ok(client) => return Ok(client),
-            Err(error)
-                if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+        let options = ConnectOptions {
+            endpoint: Some(endpoint.to_owned()),
+            endpoint_token: token.clone(),
+            ..ConnectOptions::default()
+        };
+        match connect_to_hub(options).await {
+            Ok(connection) => return Ok(connection),
+            Err(ConnectError::Io(error))
+                if cfg!(windows)
+                    && error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && Instant::now() < deadline =>
             {
                 sleep(Duration::from_millis(5)).await;
             }
-            Err(error) => return Err(error),
+            Err(ConnectError::Io(error)) => return Err(error.into()),
+            Err(error) => return Err(LocalRpcError::RemoteConnect(error.to_string())),
         }
     }
-}
-
-#[cfg(test)]
-async fn connect_stream<S>(
-    stream: S,
-    token: &str,
-    validate_interface: bool,
-) -> Result<DbgServiceClient, LocalRpcError>
-where
-    S: AsyncRead + AsyncWrite + Send + 'static,
-{
-    connect_connection(stream_connection(stream, token).await?, validate_interface).await
-}
-
-async fn stream_connection<S>(
-    stream: S,
-    token: &str,
-) -> Result<LinkRpcConnection, LocalRpcError>
-where
-    S: AsyncRead + AsyncWrite + Send + 'static,
-{
-    let transport = NdjsonTransport::from_stream(stream);
-    transport
-        .write_preamble(&Preamble::new(Some(token.to_owned())))
-        .await?;
-    Ok(LinkRpcConnection::new(Box::new(transport)))
-}
-
-async fn connect_connection(
-    connection: LinkRpcConnection,
-    validate_interface: bool,
-) -> Result<DbgServiceClient, LocalRpcError> {
-    let run = connection.clone();
-    tokio::spawn(async move { run.run().await });
-    if validate_interface {
-        validate_interfaces(&DirectoryServiceClient::new(connection.clone())).await?;
-    }
-    Ok(DbgServiceClient::new(connection))
 }
 
 async fn validate_interfaces(directory: &DirectoryServiceClient) -> Result<(), LocalRpcError> {
@@ -547,6 +157,368 @@ async fn validate_interfaces(directory: &DirectoryServiceClient) -> Result<(), L
     Ok(())
 }
 
+/// How `dbgjs-service` serves its one process-wide [`DebuggerService`].
+#[derive(Clone, Debug)]
+pub struct ServeOptions {
+    /// The endpoint URI; `None` uses `LINKRPC_ENDPOINT`.
+    pub endpoint: Option<String>,
+    /// Overrides the URI's and the environment's token. Listeners require one.
+    pub token: Option<String>,
+    /// When dialing, the namespace to claim (a descendant of the hub's grant). Otherwise an
+    /// additional mount point next to the root.
+    pub service_id: Option<String>,
+    /// Where contexts persist.
+    pub contexts_file: PathBuf,
+    /// Record the endpoint URI and token here, for local clients to find this service.
+    pub endpoint_file: Option<PathBuf>,
+}
+
+/// Serve the debugger service until the endpoint closes (stdio or dial) or the service shuts
+/// down. Every peer shares the same service and contexts.
+pub async fn serve(options: ServeOptions) -> Result<(), LocalRpcError> {
+    let (shutdown_sender, mut shutdown_receiver) = watch::channel(false);
+    let service = Arc::new(DebuggerService::load(
+        shutdown_sender,
+        options.contexts_file.clone(),
+    )?);
+    service.supervise_idle_connections();
+    let socket_directory = prepare_unix_listener_directory(options.endpoint.as_deref())?;
+    let host = start_participant(&options, service.clone()).await?;
+    let published = match &options.endpoint_file {
+        Some(endpoint_file) => {
+            let endpoint = LocalServiceEndpoint {
+                process_id: std::process::id(),
+                address: LocalServiceAddress::Endpoint {
+                    endpoint: dialable_endpoint(host.endpoint()),
+                },
+                token: options.token.clone().unwrap_or_default(),
+                description: Some(service_api::service_description()),
+            };
+            write_endpoint(endpoint_file, &endpoint)?;
+            Some((endpoint_file, endpoint))
+        }
+        None => None,
+    };
+    eprintln!("dbgjs-service: serving on {}", host.endpoint());
+    tokio::select! {
+        () = host.closed() => {},
+        result = shutdown_receiver.wait_for(|shutdown| *shutdown) => {
+            result.map_err(|error| LocalRpcError::Rpc(error.to_string()))?;
+        },
+    }
+    if let Some((endpoint_file, endpoint)) = &published {
+        remove_endpoint_if_owned(endpoint_file, endpoint);
+    }
+    host.close();
+    host.closed().await;
+    if !*shutdown_receiver.borrow() {
+        service
+            .shutdown(&CallCtx::default())
+            .await
+            .map_err(|error| LocalRpcError::Rpc(format!("{error:?}")))?;
+        shutdown_receiver
+            .wait_for(|shutdown| *shutdown)
+            .await
+            .map_err(|error| LocalRpcError::Rpc(error.to_string()))?;
+    }
+    drop(host);
+    if let Some(directory) = socket_directory {
+        let _ = fs::remove_dir(directory);
+    }
+    Ok(())
+}
+
+/// Serve the local daemon on a fresh private socket or pipe with a random token, recorded in
+/// `endpoint_file`.
+pub async fn serve_local(endpoint_file: &Path) -> Result<(), LocalRpcError> {
+    let contexts_file = persistent_state_file(endpoint_file);
+    seed_contexts_file(&contexts_file)?;
+    serve(ServeOptions {
+        endpoint: Some(local_listen_endpoint()?),
+        token: Some(random_token()?),
+        service_id: None,
+        contexts_file,
+        endpoint_file: Some(endpoint_file.to_owned()),
+    })
+    .await
+}
+
+async fn start_participant(
+    options: &ServeOptions,
+    service: Arc<DebuggerService>,
+) -> Result<StartedEndpoint, LocalRpcError> {
+    let dials = endpoint_dials(options.endpoint.as_deref());
+    let extra_mount = (!dials).then(|| options.service_id.clone()).flatten();
+    let setup = move |context: ParticipantContext| {
+        let service = service.clone();
+        let extra_mount = extra_mount.clone();
+        async move {
+            let mut mounts = vec![None];
+            for service_id in [context.service_id.clone(), extra_mount].into_iter().flatten() {
+                if !mounts.contains(&Some(service_id.clone())) {
+                    mounts.push(Some(service_id));
+                }
+            }
+            let connection = context.connection();
+            for service_id in &mounts {
+                service_api::register(connection, service.clone(), service_id.as_deref())?;
+            }
+            connection.enable_reflection();
+            for service_id in mounts.iter().flatten() {
+                connection.enable_reflection_for(service_id);
+            }
+            Ok::<_, BoxError>(())
+        }
+    };
+    let participant_options = || ParticipantOptions {
+        endpoint: EndpointOptions {
+            endpoint: options.endpoint.clone(),
+            token: options.token.clone(),
+            ..EndpointOptions::default()
+        },
+        registration_mode: RegistrationMode::All,
+        service_id: dials.then(|| options.service_id.clone()).flatten(),
+    };
+    // A hub daemon may start its services while its own listener is still coming up.
+    let retry = RetryOptions::default();
+    let mut attempt = 1;
+    loop {
+        match host_participant(participant_options(), setup.clone()).await {
+            Ok(host) => return Ok(host),
+            Err(ConnectError::Io(_) | ConnectError::Ws(_)) if dials && attempt < retry.attempts => {
+                attempt += 1;
+                sleep(retry.delay).await;
+            }
+            Err(error) => return Err(LocalRpcError::Serve(error.to_string())),
+        }
+    }
+}
+
+/// Whether `endpoint` (or the environment's) dials out rather than serving stdio or listening.
+fn endpoint_dials(endpoint: Option<&str>) -> bool {
+    let endpoint = endpoint
+        .map(str::to_owned)
+        .or_else(|| env::var(LINKRPC_ENDPOINT_ENV).ok())
+        .or_else(|| env::var("HUBRPC_ENDPOINT").ok())
+        .unwrap_or_default();
+    !(endpoint == "stdio" || endpoint.starts_with("stdio:") || is_listen_endpoint(&endpoint))
+}
+
+pub fn is_listen_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("listen:")
+}
+
+/// A listener on every interface is dialed locally through loopback.
+fn dialable_endpoint(endpoint: &str) -> String {
+    endpoint
+        .replacen("://0.0.0.0:", "://127.0.0.1:", 1)
+        .replacen("://[::]:", "://[::1]:", 1)
+}
+
+/// Create the private parent directory of a `listen:unix:` socket; returns it if it was created.
+fn prepare_unix_listener_directory(
+    endpoint: Option<&str>,
+) -> Result<Option<PathBuf>, LocalRpcError> {
+    let Some(path) = endpoint.and_then(|endpoint| endpoint.strip_prefix("listen:unix:")) else {
+        return Ok(None);
+    };
+    let path = Path::new(path.split('?').next().unwrap_or_default());
+    let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    Ok(ensure_private_directory(parent)?.then(|| parent.to_owned()))
+}
+
+/// A fresh `listen:` URI for the local daemon: a named pipe on Windows, else a Unix socket in a
+/// new private directory.
+pub fn local_listen_endpoint() -> Result<String, LocalRpcError> {
+    #[cfg(windows)]
+    {
+        let fingerprint = service_api::service_description().contract_fingerprint;
+        let fingerprint = &fingerprint[..fingerprint.len().min(16)];
+        Ok(format!(
+            "listen:npipe://./pipe/dbgjs-{fingerprint}-{}",
+            &random_token()?[..32]
+        ))
+    }
+    #[cfg(unix)]
+    {
+        Ok(format!("listen:unix:{}", unix_socket_path()?.display()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Err(LocalRpcError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(unix)]
+fn unix_socket_path() -> Result<PathBuf, LocalRpcError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    const CONSERVATIVE_SUN_PATH_LIMIT: usize = 100;
+    let token = random_token()?;
+    let directory_name = format!("dbgjs-{}", &token[..16]);
+    let candidates = [
+        env::temp_dir().join(&directory_name).join("service.sock"),
+        Path::new("/tmp").join(directory_name).join("service.sock"),
+    ];
+    candidates
+        .into_iter()
+        .find(|path| path.as_os_str().as_bytes().len() < CONSERVATIVE_SUN_PATH_LIMIT)
+        .ok_or(LocalRpcError::UnixSocketPathTooLong)
+}
+
+/// Split a `token=` query parameter off an endpoint URI; other parameters are kept as written.
+pub fn split_endpoint_token(endpoint: &str) -> (String, Option<String>) {
+    let Some((base, query)) = endpoint.split_once('?') else {
+        return (endpoint.to_owned(), None);
+    };
+    let mut token = None;
+    let mut kept = Vec::new();
+    for parameter in query.split('&') {
+        match parameter.strip_prefix("token=") {
+            Some(value) => {
+                token = Some(percent_decode_str(value).decode_utf8_lossy().into_owned());
+            }
+            None => kept.push(parameter),
+        }
+    }
+    if token.is_none() {
+        return (endpoint.to_owned(), None);
+    }
+    let endpoint = if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    (endpoint, token)
+}
+
+/// The local daemon's endpoint file: where it listens, the token it requires, and its contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServiceEndpoint {
+    pub process_id: u32,
+    #[serde(flatten)]
+    pub address: LocalServiceAddress,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<service_api::ServiceDescription>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LocalServiceAddress {
+    /// A LinkRPC endpoint URI, dialed with the `hubrpc::initialize` handshake.
+    Endpoint { endpoint: String },
+    /// A socket or pipe of an older build, which expects a token preamble instead.
+    Legacy { transport: LegacyTransportEndpoint },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LegacyTransportEndpoint {
+    NamedPipe { pipe_name: String },
+    UnixSocket { path: PathBuf },
+}
+
+/// The current contract's endpoint file. Older builds used `service.json` in the same directory,
+/// so both can run side by side.
+pub fn default_state_file() -> PathBuf {
+    if let Some(path) = env::var_os("DBGJS_SERVICE_STATE") {
+        return PathBuf::from(path);
+    }
+    default_service_directory()
+        .join("services")
+        .join(service_api::service_description().contract_fingerprint)
+        .join("endpoint.json")
+}
+
+pub fn default_service_directory() -> PathBuf {
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("dbgjs");
+    }
+    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime_dir).join("dbgjs");
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home).join(".cache").join("dbgjs");
+    }
+    env::temp_dir().join(format!("dbgjs-{}", std::process::id()))
+}
+
+/// The contexts file of the service whose endpoint file is `endpoint_file`, next to it, so
+/// services of different contracts never write the same file.
+pub fn persistent_state_file(endpoint_file: &Path) -> PathBuf {
+    endpoint_file.with_extension("contexts.json")
+}
+
+/// Seed a missing contexts file of the default local daemon once from the contexts file older
+/// builds shared across contracts.
+pub fn seed_contexts_file(contexts_file: &Path) -> Result<(), LocalRpcError> {
+    let shared = default_service_directory().join("service.contexts.json");
+    if contexts_file != persistent_state_file(&default_state_file())
+        || env::var_os("DBGJS_SERVICE_STATE").is_some()
+        || contexts_file.exists()
+        || !shared.exists()
+    {
+        return Ok(());
+    }
+    if let Some(parent) = contexts_file.parent() {
+        ensure_private_directory(parent)?;
+    }
+    write_private_file(contexts_file, &fs::read(shared)?)?;
+    Ok(())
+}
+
+pub fn selection_state_file(endpoint_file: &Path) -> PathBuf {
+    shared_state_file(endpoint_file).with_extension("selection.json")
+}
+
+/// The hub participant's state file. Unlike the local endpoint, it is shared by all contracts.
+pub fn default_hub_state_file() -> PathBuf {
+    shared_state_file(&default_state_file()).with_extension("hub.json")
+}
+
+/// CLI and hub state live in the service directory, shared by all contracts.
+fn shared_state_file(endpoint_file: &Path) -> PathBuf {
+    if env::var_os("DBGJS_SERVICE_STATE").is_none() && endpoint_file == default_state_file() {
+        default_service_directory().join("service.json")
+    } else {
+        endpoint_file.to_owned()
+    }
+}
+
+pub fn startup_error_file(endpoint_file: &Path) -> PathBuf {
+    endpoint_file.with_extension("startup-error.txt")
+}
+
+pub fn write_startup_error(endpoint_file: &Path, message: &str) -> Result<(), LocalRpcError> {
+    let path = startup_error_file(endpoint_file);
+    if let Some(parent) = path.parent() {
+        ensure_private_directory(parent)?;
+    }
+    write_private_file(&path, message.as_bytes())?;
+    Ok(())
+}
+
+pub fn read_endpoint(path: &Path) -> Result<LocalServiceEndpoint, LocalRpcError> {
+    let bytes = fs::read(path)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Connect to the service recorded in an endpoint file.
+pub async fn connect_endpoint_file(
+    endpoint: &LocalServiceEndpoint,
+) -> Result<DbgServiceClient, LocalRpcError> {
+    match &endpoint.address {
+        LocalServiceAddress::Endpoint { endpoint: uri } => {
+            connect_endpoint(uri, Some(endpoint.token.clone()), "").await
+        }
+        LocalServiceAddress::Legacy { .. } => Err(LocalRpcError::LegacyEndpoint),
+    }
+}
+
 pub async fn connect_existing(state_file: &Path) -> Result<DbgServiceClient, LocalRpcError> {
     timeout(STARTUP_TIMEOUT, connect_existing_inner(state_file))
         .await
@@ -555,7 +527,7 @@ pub async fn connect_existing(state_file: &Path) -> Result<DbgServiceClient, Loc
 
 async fn connect_existing_inner(state_file: &Path) -> Result<DbgServiceClient, LocalRpcError> {
     let endpoint = read_endpoint(state_file)?;
-    let client = connect_endpoint(&endpoint).await?;
+    let client = connect_endpoint_file(&endpoint).await?;
     let info = client
         .service
         .service_info()
@@ -580,6 +552,7 @@ pub async fn ensure_service(state_file: &Path) -> Result<DbgServiceClient, Local
     }
     let startup_lock = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(state_file.with_extension("startup.lock"))?;
@@ -643,65 +616,24 @@ pub async fn ensure_service(state_file: &Path) -> Result<DbgServiceClient, Local
     })
 }
 
-pub fn read_endpoint(path: &Path) -> Result<LocalServiceEndpoint, LocalRpcError> {
-    let bytes = fs::read(path)?;
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
-async fn serve_peer(
-    stream: impl AsyncRead + AsyncWrite + Send + 'static,
-    expected_token: &str,
-    service: Arc<DebuggerService>,
-) -> Result<(), LocalRpcError> {
-    let transport = NdjsonTransport::from_stream(stream);
-    let Some(preamble) = transport.read_preamble().await? else {
-        return Ok(());
-    };
-    if preamble.hello != 1 || preamble.token.as_deref() != Some(expected_token) {
-        return Err(LocalRpcError::AuthenticationFailed);
-    }
-
-    let connection = service_connection(transport, service, None)?;
-    connection.run().await;
-    Ok(())
-}
-
-fn service_connection(
-    transport: impl MessageTransport + 'static,
-    service: Arc<DebuggerService>,
-    service_id: Option<&str>,
-) -> Result<LinkRpcConnection, LocalRpcError> {
-    let connection = LinkRpcConnection::new(Box::new(transport));
-    register_service(&connection, service, service_id)?;
-    Ok(connection)
-}
-
-/// Register the debugger service (under `service_id`, if any) plus reflection for it.
-fn register_service(
-    connection: &LinkRpcConnection,
-    service: Arc<DebuggerService>,
-    service_id: Option<&str>,
-) -> Result<(), LocalRpcError> {
-    service_api::register(connection, service, service_id)?;
-    connection.enable_reflection();
-    if let Some(service_id) = service_id {
-        connection.enable_reflection_for(service_id);
-    }
-    Ok(())
-}
-
 fn write_endpoint(path: &Path, endpoint: &LocalServiceEndpoint) -> Result<(), LocalRpcError> {
     if let Some(parent) = path.parent() {
         ensure_private_directory(parent)?;
     }
-    let mut file = AtomicWriteFile::open(path)?;
-    file.write_all(&serde_json::to_vec(endpoint)?)?;
-    file.commit()?;
-    restrict_private_file(path)?;
+    write_private_file(path, &serde_json::to_vec(endpoint)?)?;
     Ok(())
 }
 
-fn ensure_private_directory(path: &Path) -> Result<(), std::io::Error> {
+/// Atomically replace `path` with `contents`, readable only by the current user on Unix.
+pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
+    let mut file = AtomicWriteFile::open(path)?;
+    file.write_all(contents)?;
+    file.commit()?;
+    restrict_private_file(path)
+}
+
+/// Create `path` (owner-only on Unix) if missing; returns whether it was created.
+pub fn ensure_private_directory(path: &Path) -> Result<bool, std::io::Error> {
     let created = match fs::create_dir(path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
@@ -716,8 +648,7 @@ fn ensure_private_directory(path: &Path) -> Result<(), std::io::Error> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
-    let _ = created;
-    Ok(())
+    Ok(created)
 }
 
 fn restrict_private_file(path: &Path) -> Result<(), std::io::Error> {
@@ -736,6 +667,8 @@ fn remove_endpoint_if_owned(path: &Path, endpoint: &LocalServiceEndpoint) {
     }
 }
 
+/// Start the local daemon detached on a fresh `listen:` endpoint. Its token travels in the
+/// environment, never on the command line.
 fn spawn_service(state_file: &Path) -> Result<PathBuf, LocalRpcError> {
     let executable = match env::var_os("DBGJS_SERVICE_EXE") {
         Some(path) => PathBuf::from(path),
@@ -751,8 +684,14 @@ fn spawn_service(state_file: &Path) -> Result<PathBuf, LocalRpcError> {
     };
     let mut command = Command::new(&executable);
     command
+        .arg("--endpoint")
+        .arg(local_listen_endpoint()?)
         .arg("--state-file")
         .arg(state_file)
+        .env(LINKRPC_TOKEN_ENV, random_token()?)
+        .env_remove(LINKRPC_ENDPOINT_ENV)
+        .env_remove("HUBRPC_ENDPOINT")
+        .env_remove("HUBRPC_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -856,12 +795,15 @@ pub enum LocalRpcError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Connection(#[from] linkrpc::connection::hub_connection::ConnError),
-    #[error("local service authentication failed")]
-    AuthenticationFailed,
-    #[error("failed to connect to the remote debugger service: {0}")]
+    #[error("failed to connect to the debugger service: {0}")]
     RemoteConnect(String),
+    #[error("failed to serve the debugger service: {0}")]
+    Serve(String),
+    #[error(
+        "the service was started by an older dbgjs build that uses a legacy transport; \
+         stop it with that build or end its process"
+    )]
+    LegacyEndpoint,
     #[error("local service does not expose required LinkRPC interface '{0}'")]
     InterfaceMissing(String),
     #[error(
@@ -916,8 +858,6 @@ pub enum LocalRpcError {
     UnsupportedPlatform,
     #[error("no temporary directory can hold a Unix socket path within platform limits")]
     UnixSocketPathTooLong,
-    #[error("local service transport is unsupported on this platform: {0:?}")]
-    UnsupportedTransport(LocalTransportEndpoint),
 }
 
 impl LocalRpcError {
@@ -931,6 +871,7 @@ impl LocalRpcError {
 mod tests {
     use super::*;
     use linkrpc::prelude::{CallCtx, JsonRpcError, RegisterOptions, link_rpc_interface};
+    use linkrpc_tokio::start_endpoint;
 
     #[link_rpc_interface(id = "dev.dbgjs.cdp-debugger")]
     trait LegacyLifecycleApi {
@@ -957,37 +898,37 @@ mod tests {
         }
     }
 
-    async fn connect_lifecycle_only(
-        current_schema: bool,
-        validate_interface: bool,
-    ) -> Result<DbgServiceClient, LocalRpcError> {
-        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move {
-            let transport = NdjsonTransport::from_stream(server_stream);
-            let preamble = transport.read_preamble().await.unwrap().unwrap();
-            assert_eq!(preamble.token.as_deref(), Some("test"));
-            let connection = LinkRpcConnection::new(Box::new(transport));
-            let definition = if current_schema {
-                service_api::service_api::interface()
-            } else {
-                legacy_lifecycle_api::interface()
-            };
-            connection
-                .register(
+    /// Listen with only the lifecycle facet registered, in the current or a legacy schema.
+    async fn serve_lifecycle_only(current_schema: bool) -> StartedEndpoint {
+        start_endpoint(
+            EndpointOptions {
+                endpoint: Some(local_listen_endpoint().unwrap()),
+                token: Some("test".into()),
+                ..EndpointOptions::default()
+            },
+            move |peer| async move {
+                let definition = if current_schema {
+                    service_api::service_api::interface()
+                } else {
+                    legacy_lifecycle_api::interface()
+                };
+                peer.connection().register(
                     Arc::new(definition),
                     Arc::new(LegacyLifecycleApiServer::new(Arc::new(LegacyLifecycle))),
                     RegisterOptions::default(),
-                )
-                .unwrap();
-            connection.enable_reflection();
-            connection.run().await;
-        });
-        connect_stream(client_stream, "test", validate_interface).await
+                )?;
+                peer.connection().enable_reflection();
+                Ok::<_, BoxError>(())
+            },
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
     async fn service_validation_checks_facets_beyond_lifecycle() {
-        let result = connect_lifecycle_only(true, true).await;
+        let host = serve_lifecycle_only(true).await;
+        let result = connect_endpoint(host.endpoint(), Some("test".into()), "").await;
         assert!(matches!(
             result,
             Err(LocalRpcError::InterfaceMissing(id)) if id == service_api::context_api::interface().id()
@@ -996,12 +937,18 @@ mod tests {
 
     #[tokio::test]
     async fn service_lifecycle_keeps_old_daemon_shutdown_compatible() {
+        let host = serve_lifecycle_only(false).await;
         assert!(matches!(
-            connect_lifecycle_only(false, true).await,
+            connect_endpoint(host.endpoint(), Some("test".into()), "").await,
             Err(LocalRpcError::InterfaceHashMismatch { interface_id, .. })
                 if interface_id == service_api::service_api::interface().id()
         ));
-        let client = connect_lifecycle_only(false, false).await.unwrap();
+        let connection = open_connection(host.endpoint(), Some("test".into()))
+            .await
+            .unwrap();
+        let run = connection.clone();
+        tokio::spawn(async move { run.run().await });
+        let client = DbgServiceClient::new(connection);
         assert_eq!(
             client
                 .service
@@ -1012,6 +959,52 @@ mod tests {
             "legacy"
         );
         assert!(client.service.shutdown().await.unwrap());
+    }
+
+    #[test]
+    fn endpoint_tokens_are_split_off_and_other_parameters_kept() {
+        assert_eq!(
+            split_endpoint_token("ws://h:1/p?token=a%2Bb"),
+            ("ws://h:1/p".to_owned(), Some("a+b".to_owned()))
+        );
+        assert_eq!(
+            split_endpoint_token("cmd-stdio:?argv=x&token=t&argv=y"),
+            ("cmd-stdio:?argv=x&argv=y".to_owned(), Some("t".to_owned()))
+        );
+        assert_eq!(
+            split_endpoint_token("unix:/s.sock"),
+            ("unix:/s.sock".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn endpoint_files_of_older_builds_are_read_as_legacy() {
+        let legacy: LocalServiceEndpoint = serde_json::from_value(serde_json::json!({
+            "processId": 1,
+            "transport": { "kind": "namedPipe", "pipe_name": r"\\.\pipe\dbgjs-x" },
+            "token": "t",
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.address,
+            LocalServiceAddress::Legacy {
+                transport: LegacyTransportEndpoint::NamedPipe {
+                    pipe_name: r"\\.\pipe\dbgjs-x".into()
+                }
+            }
+        );
+        let current = LocalServiceEndpoint {
+            process_id: 1,
+            address: LocalServiceAddress::Endpoint {
+                endpoint: "npipe://./pipe/dbgjs-x".into(),
+            },
+            token: "t".into(),
+            description: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&current).unwrap(),
+            serde_json::json!({ "processId": 1, "endpoint": "npipe://./pipe/dbgjs-x", "token": "t" })
+        );
     }
 
     #[cfg(unix)]
@@ -1027,14 +1020,14 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
 
-        ensure_private_directory(&root).unwrap();
+        assert!(!ensure_private_directory(&root).unwrap());
         assert_eq!(
             fs::metadata(&root).unwrap().permissions().mode() & 0o777,
             0o755
         );
 
         let created = root.join("created");
-        ensure_private_directory(&created).unwrap();
+        assert!(ensure_private_directory(&created).unwrap());
         assert_eq!(
             fs::metadata(&created).unwrap().permissions().mode() & 0o777,
             0o700
@@ -1058,18 +1051,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_listener_requires_its_token_and_serves_one_shared_service() {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint_file = directory.path().join("endpoint.json");
+        let server = tokio::spawn(serve(ServeOptions {
+            endpoint: Some("listen:ws://0.0.0.0:0".into()),
+            token: Some("ws-secret".into()),
+            service_id: Some("shared/dbgjs".into()),
+            contexts_file: directory.path().join("contexts.json"),
+            endpoint_file: Some(endpoint_file.clone()),
+        }));
+        let endpoint = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(endpoint) = read_endpoint(&endpoint_file) {
+                    break endpoint;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let LocalServiceAddress::Endpoint { endpoint: uri } = &endpoint.address else {
+            panic!("expected an endpoint URI");
+        };
+        assert!(uri.starts_with("ws://127.0.0.1:"), "{uri}");
+        assert_eq!(endpoint.token, "ws-secret");
+
+        let wrong = RemoteServiceEndpoint {
+            endpoint: format!("{uri}?token=wrong"),
+            service_id: None,
+            token: None,
+        };
+        assert!(connect_remote(&wrong).await.is_err());
+        let root = connect_remote(&RemoteServiceEndpoint {
+            endpoint: format!("{uri}?token=ws-secret"),
+            service_id: None,
+            token: None,
+        })
+        .await
+        .unwrap();
+        root.contexts
+            .put_context("shared".into(), service_api::ContextKind::Named, None)
+            .await
+            .unwrap();
+        let mounted = connect_remote(&RemoteServiceEndpoint {
+            endpoint: uri.clone(),
+            service_id: Some("shared/dbgjs".into()),
+            token: Some("ws-secret".into()),
+        })
+        .await
+        .unwrap();
+        assert!(mounted.contexts.get_context("shared".into()).await.is_ok());
+
+        assert!(mounted.service.shutdown().await.unwrap());
+        server.await.unwrap().unwrap();
+        assert!(!endpoint_file.exists());
+    }
+
+    #[tokio::test]
     async fn service_facets_share_state_and_route_over_native_local_ipc() {
         let state_file = env::temp_dir().join(format!(
             "dbgjs-local-rpc-{}-{}.json",
             std::process::id(),
             random_token().unwrap()
         ));
-        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
         let server_state_file = state_file.clone();
         let server = tokio::spawn(async move {
-            serve_local(&server_state_file, shutdown_sender, shutdown_receiver)
-                .await
-                .unwrap();
+            serve_local(&server_state_file).await.unwrap();
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1080,6 +1128,14 @@ mod tests {
             assert!(Instant::now() < deadline, "service did not become ready");
             sleep(Duration::from_millis(10)).await;
         };
+        let LocalServiceAddress::Endpoint { endpoint } = read_endpoint(&state_file).unwrap().address
+        else {
+            panic!("expected an endpoint URI");
+        };
+        assert!(
+            endpoint.starts_with(if cfg!(windows) { "npipe://" } else { "unix:" }),
+            "{endpoint}"
+        );
 
         let created = client
             .contexts
