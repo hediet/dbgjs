@@ -2255,7 +2255,7 @@ struct SelectionStore {
     schema_version: u32,
     #[serde(default)]
     cwd_bindings: BTreeMap<String, String>,
-    /// Context id ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ the remote service it lives in. Contexts without an entry are local.
+    /// Context id → the remote service it lives in. Contexts without an entry are local.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     context_services: BTreeMap<String, RemoteServiceEndpoint>,
     #[serde(default)]

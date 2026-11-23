@@ -14,7 +14,7 @@ import {
 } from "../apiTypes.js";
 import { DaemonClient, defaultServiceStateFile, parseEndpointFile } from "../daemonClient.js";
 import { ensureDaemonProcess, listDaemonServices, resolveDaemonExecutable } from "../daemonProcess.js";
-import { connectDaemon } from "../daemonTransport.js";
+import { connectDaemon, socketPath } from "../daemonTransport.js";
 import { DbgServiceClient } from "../dbgServiceClient.js";
 import {
 	CaptureApi, ContextApi, CoverageApi, CpuProfilerApi, HeapProfilerApi, TargetDebuggerApi,
@@ -36,13 +36,13 @@ test("daemon state uses the dbgjs namespace on every platform", () => {
 		LOCALAPPDATA: "local",
 	}), "custom-service.json");
 	assert.equal(defaultServiceStateFile({ LOCALAPPDATA: "local" }),
-		join("local", "dbgjs", "services", serviceContractFingerprint, "service.json"));
+		join("local", "dbgjs", "services", serviceContractFingerprint, "endpoint.json"));
 	assert.equal(defaultServiceStateFile({ XDG_RUNTIME_DIR: "runtime" }),
-		join("runtime", "dbgjs", "services", serviceContractFingerprint, "service.json"));
+		join("runtime", "dbgjs", "services", serviceContractFingerprint, "endpoint.json"));
 	assert.equal(defaultServiceStateFile({ HOME: "home" }),
-		join("home", ".cache", "dbgjs", "services", serviceContractFingerprint, "service.json"));
+		join("home", ".cache", "dbgjs", "services", serviceContractFingerprint, "endpoint.json"));
 	assert.equal(defaultServiceStateFile({}),
-		join(tmpdir(), `dbgjs-${process.pid}`, "services", serviceContractFingerprint, "service.json"));
+		join(tmpdir(), `dbgjs-${process.pid}`, "services", serviceContractFingerprint, "endpoint.json"));
 });
 
 test("workspace context identity uses lexical lowercase absolute paths", () => {
@@ -264,21 +264,24 @@ test("daemon discovery prefers the extension's bundled executable", async () => 
 	}
 });
 
-test("daemon endpoint parsing accepts the Rust named-pipe shape", () => {
+test("daemon endpoint parsing reads the endpoint URI and rejects legacy transports", () => {
 	assert.deepEqual(
 		parseEndpointFile({
-			process_id: 42,
-			transport: {
-				kind: "namedPipe",
-				pipe_name: "\\\\.\\pipe\\dbgjs-test",
-			},
+			processId: 42,
+			endpoint: "npipe://./pipe/dbgjs-test",
 			token: "test-token",
 		}),
-		{
-			address: "\\\\.\\pipe\\dbgjs-test",
-			token: "test-token",
-		},
+		{ endpoint: "npipe://./pipe/dbgjs-test", token: "test-token" },
 	);
+	assert.throws(() => parseEndpointFile({
+		processId: 42,
+		transport: { kind: "namedPipe", pipe_name: "\\\\.\\pipe\\dbgjs-test" },
+		token: "test-token",
+	}), /older build/);
+	assert.equal(socketPath("npipe://./pipe/dbgjs-test"), "\\\\.\\pipe\\dbgjs-test");
+	assert.equal(socketPath("unix:/tmp/dbgjs/service.sock"), "/tmp/dbgjs/service.sock");
+	assert.equal(socketPath("/tmp/raw.sock"), "/tmp/raw.sock");
+	assert.throws(() => socketPath("ws://127.0.0.1:1/"), /Unsupported/);
 });
 
 test("extension service commands guard automatic startup but allow explicit parallel startup", {
@@ -322,7 +325,7 @@ test("debug service facets route through one authenticated connection", async ()
 	const sockets = new Set<Socket>();
 	const requests: { method: string; params: unknown }[] = [];
 	let connections = 0;
-	let preambles = 0;
+	let handshakes = 0;
 	const server = createServer((socket) => {
 		connections++;
 		sockets.add(socket);
@@ -338,9 +341,8 @@ test("debug service facets route through one authenticated connection", async ()
 				}
 				const message = JSON.parse(buffer.slice(0, newline));
 				buffer = buffer.slice(newline + 1);
-				if ("hello" in message) {
-					assert.deepEqual(message, { hello: 1, token: "facet-token" });
-					preambles++;
+				if (answerHandshake(socket, message, "facet-token")) {
+					handshakes++;
 					continue;
 				}
 				requests.push({ method: message.method, params: message.params });
@@ -384,7 +386,7 @@ test("debug service facets route through one authenticated connection", async ()
 		}
 		assert.deepEqual(requests, cases.map(([method, params]) => ({ method, params })));
 		assert.equal(connections, 1);
-		assert.equal(preambles, 1);
+		assert.equal(handshakes, 1);
 	} finally {
 		daemon.close();
 		await closeServer(server, sockets);
@@ -409,7 +411,7 @@ test("extension contract validation rejects a different running service", async 
 				if (newline < 0) return;
 				const message = JSON.parse(buffer.slice(0, newline));
 				buffer = buffer.slice(newline + 1);
-				if ("hello" in message) continue;
+				if (answerHandshake(socket, message, "test-token")) continue;
 				assert.equal(message.method, "dev.dbgjs.discovery.v1::describe");
 				socket.write(`${JSON.stringify({
 					jsonrpc: "2.0",
@@ -423,12 +425,7 @@ test("extension contract validation rejects a different running service", async 
 		});
 	});
 	await listen(server, endpoint);
-	await writeFile(stateFile, JSON.stringify({
-		transport: process.platform === "win32"
-			? { kind: "namedPipe", pipeName: endpoint }
-			: { kind: "unixSocket", path: endpoint },
-		token: "test-token",
-	}));
+	await writeFile(stateFile, JSON.stringify({ endpoint, token: "test-token" }));
 	const client = await DaemonClient.connect(stateFile);
 	try {
 		await client.validateContract();
@@ -460,7 +457,7 @@ test("generated capability failures remain typed values and throwing adapters pr
 				if (newline < 0) return;
 				const message = JSON.parse(buffer.slice(0, newline));
 				buffer = buffer.slice(newline + 1);
-				if ("hello" in message) continue;
+				if (answerHandshake(socket, message, "typed-token")) continue;
 				if (generic) {
 					sendError(socket, message.id, diagnostic);
 					continue;
@@ -481,9 +478,7 @@ test("generated capability failures remain typed values and throwing adapters pr
 		});
 	});
 	await listen(server, endpoint);
-	await writeFile(stateFile, JSON.stringify({
-		transport: { kind: "test", path: endpoint }, token: "typed-token",
-	}));
+	await writeFile(stateFile, JSON.stringify({ endpoint, token: "typed-token" }));
 	const daemon = await connectDaemon(endpoint, "typed-token");
 	const adapter = await DaemonClient.connect(stateFile);
 	try {
@@ -563,7 +558,7 @@ test("generated capability failures remain typed values and throwing adapters pr
 	}
 });
 
-test("daemon transport preserves the preamble and handles fragmented and coalesced responses", async () => {
+test("daemon transport authenticates with the handshake and handles fragmented and coalesced responses", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "dbgjs-transport-test-"));
 	const endpoint = testEndpoint(directory);
 	const sockets = new Set<Socket>();
@@ -583,7 +578,11 @@ test("daemon transport preserves the preamble and handles fragmented and coalesc
 				}
 				const line = buffer.slice(0, newline);
 				buffer = buffer.slice(newline + 1);
-				requests.push(JSON.parse(line));
+				const message = JSON.parse(line);
+				requests.push(message);
+				if (requests.length === 1) {
+					answerHandshake(socket, message, "secret-token");
+				}
 				if (requests.length === 3) {
 					const first = requests[1] as { id: number };
 					const second = requests[2] as { id: number };
@@ -617,7 +616,12 @@ test("daemon transport preserves the preamble and handles fragmented and coalesc
 			[{ value: 1 }, { value: 2 }],
 		);
 		assert.deepEqual(requests, [
-			{ hello: 1, token: "secret-token" },
+			{
+				jsonrpc: "2.0",
+				id: 0,
+				method: "hubrpc::initialize",
+				params: { protocolVersion: 1, token: "secret-token" },
+			},
 			{
 				jsonrpc: "2.0",
 				id: 1,
@@ -660,8 +664,12 @@ test("daemon transport rejects pending requests when the peer disconnects", asyn
 				if (newline < 0) {
 					return;
 				}
+				const line = buffer.slice(0, newline);
 				buffer = buffer.slice(newline + 1);
 				lines++;
+				if (lines === 1) {
+					answerHandshake(socket, JSON.parse(line), "test-token");
+				}
 				if (lines === 2) {
 					socket.destroy();
 					return;
@@ -712,7 +720,8 @@ test("closing the daemon transport destroys its owned socket exactly once", asyn
 	const server = createServer((socket) => {
 		sockets.add(socket);
 		peerConnectedResolve();
-		socket.resume();
+		socket.setEncoding("utf8");
+		socket.once("data", (line: string) => answerHandshake(socket, JSON.parse(line), "test-token"));
 		socket.on("close", () => {
 			sockets.delete(socket);
 			peerClosedResolve();
@@ -742,7 +751,12 @@ test("daemon transport reports a close that races setup to late subscribers", as
 	const server = createServer((socket) => {
 		sockets.add(socket);
 		socket.on("close", () => sockets.delete(socket));
-		socket.destroy();
+		socket.setEncoding("utf8");
+		// Accept the handshake, then close before the client finishes its setup.
+		socket.once("data", (line: string) => {
+			answerHandshake(socket, JSON.parse(line), "test-token");
+			socket.destroy();
+		});
 	});
 	await listen(server, endpoint);
 
@@ -821,13 +835,12 @@ test("long polls do not block command RPCs", async () => {
 					continue;
 				}
 				const message = JSON.parse(line) as {
-					hello?: number;
-					token?: string;
 					id?: number;
 					method?: string;
+					params?: unknown;
 				};
 				if (!authenticated) {
-					assert.deepEqual(message, { hello: 1, token: "test-token" });
+					assert.ok(answerHandshake(socket, message, "test-token"));
 					authenticated = true;
 					continue;
 				}
@@ -849,11 +862,7 @@ test("long polls do not block command RPCs", async () => {
 		server.once("error", reject);
 		server.listen(endpoint, resolve);
 	});
-	await writeFile(stateFile, JSON.stringify({
-		process_id: process.pid,
-		transport: { kind: "test", path: endpoint },
-		token: "test-token",
-	}));
+	await writeFile(stateFile, JSON.stringify({ processId: process.pid, endpoint, token: "test-token" }));
 
 	const client = await DaemonClient.connect(stateFile);
 	try {
@@ -888,6 +897,20 @@ function target(
 		attached: true,
 		...relations,
 	};
+}
+
+/** Accept the client's `hubrpc::initialize` handshake; returns whether `message` was it. */
+function answerHandshake(
+	socket: Socket,
+	message: { id?: unknown; method?: unknown; params?: unknown },
+	token: string,
+): boolean {
+	if (message.method !== "hubrpc::initialize") {
+		return false;
+	}
+	assert.deepEqual(message.params, { protocolVersion: 1, token });
+	socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1 } })}\n`);
+	return true;
 }
 
 function sendResult(socket: Socket, id: number, result: unknown): void {

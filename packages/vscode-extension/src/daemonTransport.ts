@@ -8,13 +8,17 @@ export interface DaemonConnection {
 	close(): void;
 }
 
+/**
+ * Dial the service's LinkRPC endpoint (`npipe://./pipe/name`, `unix:/path`, or a raw socket or
+ * pipe path) and authenticate with the `hubrpc::initialize` handshake.
+ */
 export async function connectDaemon(
 	endpoint: string,
 	token: string,
 	log?: (message: string) => void,
 ): Promise<DaemonConnection> {
 	log?.(`Connecting to daemon transport ${endpoint}`);
-	const socket = createConnection(endpoint);
+	const socket = createConnection(socketPath(endpoint));
 	const closeListeners = new Set<() => void>();
 	let connection: LinkRpcConnection<undefined> | undefined;
 	let closed = false;
@@ -53,12 +57,16 @@ export async function connectDaemon(
 		rejectConnecting = undefined;
 		log?.("Connected to daemon transport");
 
-		socket.write(`${JSON.stringify({ hello: 1, token })}\n`);
 		const { transport } = await connectNdjson({
 			input: socket,
 			output: socket,
 			onClose: close,
+			initialize: { kind: "client", token },
 			trace: (direction, message) => {
+				// The handshake carries the token.
+				if ("method" in message && initializeMethods.has(message.method)) {
+					return;
+				}
 				log?.(`${direction === "send" ? "extension -> daemon" : "daemon -> extension"} ${JSON.stringify(message)}`);
 			},
 		});
@@ -84,4 +92,21 @@ export async function connectDaemon(
 		},
 		close,
 	};
+}
+
+const initializeMethods = new Set(["hubrpc::initialize", "linkrpc::initialize"]);
+
+/** The socket or pipe path of a local LinkRPC endpoint URI. */
+export function socketPath(endpoint: string): string {
+	const pipe = /^npipe:\/\/([^/]*)\/pipe\/(.+)$/i.exec(endpoint);
+	if (pipe) {
+		return `\\\\${pipe[1] || "."}\\pipe\\${pipe[2]}`;
+	}
+	if (/^unix:/i.test(endpoint)) {
+		return endpoint.slice("unix:".length).replace(/^\/\/(?=\/)/, "");
+	}
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(endpoint)) {
+		throw new Error(`Unsupported dbgjs service endpoint ${endpoint}; expected npipe:// or unix:`);
+	}
+	return endpoint;
 }

@@ -1774,7 +1774,7 @@ fn cli_spawns_service_and_manages_shared_context_state() {
         &current_view.2,
     );
     let current_view = String::from_utf8(current_view.1).unwrap();
-    assert!(current_view.contains("dbgjs daemon view â€” context shop"));
+    assert!(current_view.contains("dbgjs daemon view — context shop"));
     assert!(current_view.contains("Connection browser disconnected"));
     assert!(current_view.contains("Connection server disconnected"));
 
@@ -1794,7 +1794,7 @@ fn cli_spawns_service_and_manages_shared_context_state() {
     assert!(
         String::from_utf8(all_view.1)
             .unwrap()
-            .contains("dbgjs daemon view â€” all contexts")
+            .contains("dbgjs daemon view — all contexts")
     );
 
     let conflicting_scope = run_human_in(
@@ -3795,7 +3795,7 @@ fn escaped_prefix(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
     let prefix = chars.by_ref().take(max_chars).collect::<String>();
     let truncated = if chars.next().is_some() {
-        format!("{prefix}â€¦")
+        format!("{prefix}…")
     } else {
         prefix
     };

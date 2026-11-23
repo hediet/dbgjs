@@ -63,7 +63,7 @@ test("generated TS client drives a duplex screencast through the Rust daemon", {
 		await command(["context", "list"]);
 		started = true;
 		const endpoint = parseEndpointFile(JSON.parse(await readFile(state, "utf8")));
-		const link = await connectDaemon(endpoint.address, endpoint.token, () => {});
+		const link = await connectDaemon(endpoint.endpoint, endpoint.token, () => {});
 		links.push(link);
 		const client = new DbgServiceClient(link.connection);
 		const pagePath = join(root, "page.html");

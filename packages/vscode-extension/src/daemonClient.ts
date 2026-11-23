@@ -343,7 +343,7 @@ export function defaultServiceStateFile(environment: NodeJS.ProcessEnv = process
 	if (environment.DBGJS_SERVICE_STATE !== undefined) {
 		return environment.DBGJS_SERVICE_STATE;
 	}
-	return join(defaultServiceDirectory(environment), "services", serviceContractFingerprint, "service.json");
+	return join(defaultServiceDirectory(environment), "services", serviceContractFingerprint, "endpoint.json");
 }
 
 export function defaultServiceDirectory(environment: NodeJS.ProcessEnv = process.env): string {
@@ -363,8 +363,9 @@ export async function ensureStateDirectory(stateFile: string): Promise<void> {
 	await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
 }
 
+/** The local service's endpoint file: the LinkRPC endpoint URI it listens on and its token. */
 interface EndpointFile {
-	readonly address: string;
+	readonly endpoint: string;
 	readonly token: string;
 }
 
@@ -380,28 +381,19 @@ async function connectDaemonHub(
 	const endpoint = parseEndpointFile(
 		JSON.parse(await readFile(stateFile, "utf8")) as unknown,
 	);
-	return connectDaemon(endpoint.address, endpoint.token, scopedLog);
+	return connectDaemon(endpoint.endpoint, endpoint.token, scopedLog);
 }
 
 export function parseEndpointFile(value: unknown): EndpointFile {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
 		throw new Error("Invalid dbgjs service endpoint file");
 	}
-	const endpoint = value as Record<string, unknown>;
-	const token = endpoint.token;
-	const transport = endpoint.transport;
-	if (typeof token !== "string"
-		|| typeof transport !== "object"
-		|| transport === null
-		|| Array.isArray(transport)) {
+	const { endpoint, token, transport } = value as Record<string, unknown>;
+	if (transport !== undefined && endpoint === undefined) {
+		throw new Error("The dbgjs service was started by an older build that uses a legacy transport");
+	}
+	if (typeof endpoint !== "string" || typeof token !== "string") {
 		throw new Error("Invalid dbgjs service endpoint");
 	}
-	const transportRecord = transport as Record<string, unknown>;
-	const address = transportRecord.path
-		?? transportRecord.pipeName
-		?? transportRecord.pipe_name;
-	if (typeof address !== "string") {
-		throw new Error("Unsupported dbgjs service transport");
-	}
-	return { address, token };
+	return { endpoint, token };
 }

@@ -1,6 +1,6 @@
 //! How the debugger service is served and reached. One LinkRPC endpoint URI decides whether
-//! `dbgjs-service` serves over stdio (`stdio:`), dials a hub (`unix:`, `npipe://`, `ws://`, Ã¢â‚¬Â¦),
-//! or accepts peers (`listen:unix:Ã¢â‚¬Â¦`, `listen:npipe://Ã¢â‚¬Â¦`, `listen:ws://Ã¢â‚¬Â¦`). The CLI reaches every
+//! `dbgjs-service` serves over stdio (`stdio:`), dials a hub (`unix:`, `npipe://`, `ws://`, …),
+//! or accepts peers (`listen:unix:…`, `listen:npipe://…`, `listen:ws://…`). The CLI reaches every
 //! service the same way, through an endpoint URI plus an optional service id; the local daemon is
 //! a `listen:` service whose URI and token are recorded in a private endpoint file.
 
