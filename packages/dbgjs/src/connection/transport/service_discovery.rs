@@ -364,7 +364,8 @@ mod tests {
         assert!(check_startup_policy(&services[..1], Path::new("different.json"), true).is_ok());
     }
 
-    #[tokio::test]
+    // The service shares the runtime; give it its own threads, as in production.
+    #[tokio::test(flavor = "multi_thread")]
     async fn discovery_probes_live_services_and_never_lists_tokens() {
         let directory = tempfile::tempdir().unwrap();
         let description = service_api::service_description();
@@ -434,7 +435,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    // The service shares the runtime; give it its own threads, as in production.
+    #[tokio::test(flavor = "multi_thread")]
     async fn legacy_services_are_discovered_without_shutting_them_down() {
         use super::super::local_rpc::ensure_service;
         use linkrpc::prelude::RegisterOptions;

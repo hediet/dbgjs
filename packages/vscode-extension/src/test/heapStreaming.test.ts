@@ -134,10 +134,6 @@ test("generated TS streams real heap progress from the Rust daemon and CLI", { t
 		assert.equal(cancellationError.code, ErrorCode.cancelled);
 
 		const disconnectedLink = await connect();
-		// Like the extension's own links, call a plain method first: the TS runtime keys stream
-		// listeners by request id in both directions, so a streaming call that shares its id with
-		// the service's setup request (hubGrantedServiceId::get) would lose its progress.
-		await new DbgServiceClient(disconnectedLink.connection).discovery.describe({});
 		let disconnectProgress!: () => void;
 		const disconnectObserved = new Promise<void>(resolve => { disconnectProgress = resolve; });
 		const disconnected = new DbgServiceClient(disconnectedLink.connection).heap.capture_heap_snapshot(

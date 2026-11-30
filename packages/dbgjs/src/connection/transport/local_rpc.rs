@@ -276,7 +276,13 @@ async fn start_participant(
             token: options.token.clone(),
             ..EndpointOptions::default()
         },
-        registration_mode: RegistrationMode::All,
+        // Only a dialed hub can grant a namespace. Stdio and listener peers are plain clients,
+        // which must not receive a `hubGrantedServiceId::get` request.
+        registration_mode: if dials {
+            RegistrationMode::All
+        } else {
+            RegistrationMode::Root
+        },
         service_id: dials.then(|| options.service_id.clone()).flatten(),
     };
     // A hub daemon may start its services while its own listener is still coming up.
@@ -904,9 +910,11 @@ mod tests {
 
     /// Listen with only the lifecycle facet registered, in the current or a legacy schema.
     async fn serve_lifecycle_only(current_schema: bool) -> StartedEndpoint {
+        let endpoint = local_listen_endpoint().unwrap();
+        prepare_unix_listener_directory(Some(&endpoint)).unwrap();
         start_endpoint(
             EndpointOptions {
-                endpoint: Some(local_listen_endpoint().unwrap()),
+                endpoint: Some(endpoint),
                 token: Some("test".into()),
                 ..EndpointOptions::default()
             },
@@ -1054,7 +1062,8 @@ mod tests {
         assert!(message.contains("cargo build --bin dbgjs-service"));
     }
 
-    #[tokio::test]
+    // The service shares the runtime; give it its own threads, as in production.
+    #[tokio::test(flavor = "multi_thread")]
     async fn websocket_listener_requires_its_token_and_serves_one_shared_service() {
         let directory = tempfile::tempdir().unwrap();
         let endpoint_file = directory.path().join("endpoint.json");
@@ -1112,7 +1121,8 @@ mod tests {
         assert!(!endpoint_file.exists());
     }
 
-    #[tokio::test]
+    // The service shares the runtime; give it its own threads, as in production.
+    #[tokio::test(flavor = "multi_thread")]
     async fn service_facets_share_state_and_route_over_native_local_ipc() {
         let state_file = env::temp_dir().join(format!(
             "dbgjs-local-rpc-{}-{}.json",
