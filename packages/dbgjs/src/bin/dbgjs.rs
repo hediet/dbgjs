@@ -3048,6 +3048,7 @@ fn load_selection_store(
         == Some(2)
     {
         let mut store: SelectionStore = serde_json::from_value(value)?;
+        load_selection_tokens(path, &mut store)?;
         let plaintext_tokens = store
             .context_services
             .values()
@@ -9656,11 +9657,17 @@ mod tests {
         );
         assert_eq!(loaded.context_services["hub"], remote("unix:/hub.sock"));
 
-        // Older builds wrote tokens into the selection file; loading moves them out.
-        fs::remove_file(selection_tokens_file(&path)).unwrap();
-        fs::write(&path, selection.replace("ws://h:1/", "ws://h:1/?token=old")).unwrap();
+        // Older builds wrote tokens into the selection file; loading moves them out and keeps the
+        // tokens already stored for other contexts.
+        store
+            .context_services
+            .insert("other".into(), remote("ws://other:1/?token=kept"));
+        write_selection_store(&path, &store).unwrap();
+        let selection = fs::read_to_string(&path).unwrap();
+        fs::write(&path, selection.replacen("\"ws://h:1/\"", "\"ws://h:1/?token=old\"", 1)).unwrap();
         let migrated = load_selection_store(&path, "/").unwrap();
         assert_eq!(migrated.context_services["ws"].token.as_deref(), Some("old"));
+        assert_eq!(migrated.context_services["other"].token.as_deref(), Some("kept"));
         assert!(!fs::read_to_string(&path).unwrap().contains("old"));
     }
 

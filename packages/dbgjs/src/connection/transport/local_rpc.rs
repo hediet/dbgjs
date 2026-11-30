@@ -626,7 +626,11 @@ fn write_endpoint(path: &Path, endpoint: &LocalServiceEndpoint) -> Result<(), Lo
 
 /// Atomically replace `path` with `contents`, readable only by the current user on Unix.
 pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
-    let mut file = AtomicWriteFile::open(path)?;
+    let mut options = atomic_write_file::OpenOptions::new();
+    // Create the temporary file owner-only, so the contents are never readable by others.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
     file.write_all(contents)?;
     file.commit()?;
     restrict_private_file(path)
