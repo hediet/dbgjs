@@ -17,7 +17,7 @@ use dbgjs::service::context_identity::{
     resolve_context_expression, synthetic_node_target_id,
 };
 use dbgjs::capture::coverage::coverage_filter::CoveragePathFilter;
-use dbgjs::connection::transport::local_rpc::{default_state_file, selection_state_file, LocalRpcError, RemoteServiceEndpoint, ServiceTarget};
+use dbgjs::connection::transport::local_rpc::{default_state_file, selection_state_file, split_endpoint_token, write_private_file, LocalRpcError, RemoteServiceEndpoint, ServiceTarget};
 use dbgjs::connection::transport::service_discovery::list_available_services;
 use dbgjs::connection::providers::playwright_proxy::{CLEANUP_RESERVE, SETUP_TIMEOUT as PLAYWRIGHT_SETUP_TIMEOUT};
 use dbgjs::debugger::promise_debugging::{
@@ -2956,6 +2956,12 @@ fn write_selection(
     write_selection_store(path, &store)
 }
 
+/// Tokens of remote context services, keyed by endpoint URI. They live in a private file next to
+/// the selection file, which only records the endpoints without their tokens.
+fn selection_tokens_file(selection_file: &Path) -> std::path::PathBuf {
+    selection_file.with_extension("tokens.json")
+}
+
 fn write_selection_store(
     path: &Path,
     store: &SelectionStore,
@@ -2963,9 +2969,42 @@ fn write_selection_store(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mut store = store.clone();
+    let mut tokens = BTreeMap::new();
+    for remote in store.context_services.values_mut() {
+        let (endpoint, uri_token) = split_endpoint_token(&remote.endpoint);
+        if let Some(token) = uri_token.or_else(|| remote.token.take()) {
+            tokens.insert(endpoint.clone(), token);
+        }
+        remote.endpoint = endpoint;
+    }
+    let tokens_file = selection_tokens_file(path);
+    if tokens.is_empty() {
+        match fs::remove_file(&tokens_file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    } else {
+        write_private_file(&tokens_file, &serde_json::to_vec_pretty(&tokens)?)?;
+    }
     let mut file = AtomicWriteFile::open(path)?;
-    file.write_all(&serde_json::to_vec_pretty(store)?)?;
+    file.write_all(&serde_json::to_vec_pretty(&store)?)?;
     file.commit()?;
+    Ok(())
+}
+
+fn load_selection_tokens(
+    selection_file: &Path,
+    store: &mut SelectionStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tokens: BTreeMap<String, String> = match fs::read(selection_tokens_file(selection_file)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(error) => return Err(error.into()),
+    };
+    for remote in store.context_services.values_mut() {
+        remote.token = tokens.get(&remote.endpoint).cloned();
+    }
     Ok(())
 }
 
@@ -3008,7 +3047,21 @@ fn load_selection_store(
         .and_then(serde_json::Value::as_u64)
         == Some(2)
     {
-        return Ok(serde_json::from_value(value)?);
+        let mut store: SelectionStore = serde_json::from_value(value)?;
+        load_selection_tokens(path, &mut store)?;
+        let plaintext_tokens = store
+            .context_services
+            .values()
+            .any(|remote| split_endpoint_token(&remote.endpoint).1.is_some());
+        if plaintext_tokens {
+            // Selection files of older builds kept tokens inside the endpoint URIs.
+            write_selection_store(path, &store)?;
+            store.context_services.values_mut().for_each(|remote| {
+                remote.endpoint = split_endpoint_token(&remote.endpoint).0;
+            });
+        }
+        load_selection_tokens(path, &mut store)?;
+        return Ok(store);
     }
 
     let legacy: LegacyCliSelection = serde_json::from_value(value)?;
@@ -3077,6 +3130,7 @@ impl ServiceOptions {
             Some(endpoint) => Ok(Some(RemoteServiceEndpoint {
                 endpoint: endpoint.to_owned(),
                 service_id: self.service_id.clone(),
+                token: None,
             })),
         }
     }
@@ -7662,6 +7716,10 @@ fn usage() -> &'static str {
   DBGJS_SERVICE_ENDPOINT/DBGJS_SERVICE_ID override this. Commands that accept --context (and
   --connection/--target) also accept it before the command name. `process list --context <id>`
   lists the processes of the machine running that context's service.
+  To reach a service on host H directly, run `dbgjs-service --endpoint listen:ws://0.0.0.0:<port>`
+  there with a secret in LINKRPC_TOKEN, then use `--service-endpoint \"ws://H:<port>?token=<secret>\"`.
+  The token grants code execution on H; use plain ws: only on loopback, a private network, or
+  behind TLS termination. Saved contexts keep such tokens in a private file, not in the selection.
 
 commands:
   dbgjs --version | -V | version
@@ -7807,7 +7865,7 @@ mod tests {
         DEFAULT_HEAP_SHOW_REFERENCE_LIMIT, DEFAULT_HEAP_STRING_LENGTH,
         DEFAULT_VALUE_PROPERTY_LIMIT, ProcessAttachLocator, RemoteServiceEndpoint, ResolvedScope,
         ScopeOptions, SelectionStore, ServiceOptions, ServiceTarget, TargetListOptions,
-        activate_selection_scope, apply_scope_selection, command_requires_context,
+        selection_tokens_file, write_selection_store, activate_selection_scope, apply_scope_selection, command_requires_context,
         connection_list_output,
         extract_scope_options, extract_service_options, load_selection_store,
         parse_attach_options,
@@ -9518,6 +9576,7 @@ mod tests {
             ServiceTarget::Remote(RemoteServiceEndpoint {
                 endpoint: endpoint.into(),
                 service_id: service_id.map(str::to_owned),
+                token: None,
             })
         };
         let options = |endpoint: Option<&str>, service_id: Option<&str>| ServiceOptions {
@@ -9530,6 +9589,7 @@ mod tests {
             RemoteServiceEndpoint {
                 endpoint: "hub".into(),
                 service_id: Some("hediet/pc2/dbgjs".into()),
+                token: None,
             },
         );
         let resolve = |explicit: &ServiceOptions, env: &ServiceOptions, context: Option<&str>| {
@@ -9563,6 +9623,55 @@ mod tests {
     }
 
     #[test]
+    fn selection_store_keeps_service_tokens_out_of_the_selection_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("service.selection.json");
+        let remote = |endpoint: &str| RemoteServiceEndpoint {
+            endpoint: endpoint.into(),
+            service_id: None,
+            token: None,
+        };
+        let mut store = SelectionStore {
+            schema_version: 2,
+            ..SelectionStore::default()
+        };
+        store
+            .context_services
+            .insert("ws".into(), remote("ws://h:1/?token=secret"));
+        store.context_services.insert("hub".into(), remote("unix:/hub.sock"));
+        write_selection_store(&path, &store).unwrap();
+        let selection = fs::read_to_string(&path).unwrap();
+        assert!(!selection.contains("secret"), "{selection}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(selection_tokens_file(&path)).unwrap())
+                .unwrap(),
+            serde_json::json!({ "ws://h:1/": "secret" })
+        );
+        let loaded = load_selection_store(&path, "/").unwrap();
+        assert_eq!(
+            loaded.context_services["ws"],
+            RemoteServiceEndpoint {
+                token: Some("secret".into()),
+                ..remote("ws://h:1/")
+            }
+        );
+        assert_eq!(loaded.context_services["hub"], remote("unix:/hub.sock"));
+
+        // Older builds wrote tokens into the selection file; loading moves them out and keeps the
+        // tokens already stored for other contexts.
+        store
+            .context_services
+            .insert("other".into(), remote("ws://other:1/?token=kept"));
+        write_selection_store(&path, &store).unwrap();
+        let selection = fs::read_to_string(&path).unwrap();
+        fs::write(&path, selection.replacen("\"ws://h:1/\"", "\"ws://h:1/?token=old\"", 1)).unwrap();
+        let migrated = load_selection_store(&path, "/").unwrap();
+        assert_eq!(migrated.context_services["ws"].token.as_deref(), Some("old"));
+        assert_eq!(migrated.context_services["other"].token.as_deref(), Some("kept"));
+        assert!(!fs::read_to_string(&path).unwrap().contains("old"));
+    }
+
+    #[test]
     fn cli_side_context_prefers_explicit_then_binding_then_mapped_path_context() {
         let mut store = SelectionStore::default();
         store.context_services.insert(
@@ -9570,6 +9679,7 @@ mod tests {
             RemoteServiceEndpoint {
                 endpoint: "hub".into(),
                 service_id: None,
+                token: None,
             },
         );
         assert_eq!(

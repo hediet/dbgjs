@@ -10,7 +10,7 @@ use serde_json::Value;
 use sourcemap::SourceMapBuilder;
 
 use dbgjs::connection::transport::local_rpc::{
-    LocalTransportEndpoint, persistent_state_file, read_endpoint, startup_error_file,
+    LocalServiceAddress, persistent_state_file, read_endpoint, startup_error_file,
 };
 
 #[test]
@@ -1684,17 +1684,14 @@ fn cli_spawns_service_and_manages_shared_context_state() {
     );
     assert_eq!(created["id"], "shop");
     assert_eq!(created["revision"], 1);
-    let endpoint = read_endpoint(&state_file).unwrap();
-    #[cfg(windows)]
-    assert!(matches!(
-        endpoint.transport,
-        LocalTransportEndpoint::NamedPipe { .. }
-    ));
-    #[cfg(unix)]
-    assert!(matches!(
-        endpoint.transport,
-        LocalTransportEndpoint::UnixSocket { .. }
-    ));
+    let LocalServiceAddress::Endpoint { endpoint } = read_endpoint(&state_file).unwrap().address
+    else {
+        panic!("the local daemon must record an endpoint URI");
+    };
+    assert!(
+        endpoint.starts_with(if cfg!(windows) { "npipe://./pipe/dbgjs-" } else { "unix:" }),
+        "{endpoint}"
+    );
 
     run_json(
         &cli,

@@ -47,7 +47,7 @@ test("generated TS streams real heap progress from the Rust daemon and CLI", { t
 		const endpoint = parseEndpointFile(JSON.parse(await readFile(state, "utf8")));
 		const wire: string[] = [];
 		const connect = async () => {
-			const link = await connectDaemon(endpoint.address, endpoint.token, message => wire.push(message));
+			const link = await connectDaemon(endpoint.endpoint, endpoint.token, message => wire.push(message));
 			links.push(link);
 			return link;
 		};

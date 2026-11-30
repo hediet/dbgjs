@@ -48,7 +48,7 @@ transport and authentication token.
 
 Select **dbgjs** in VS Code's **Output** panel to inspect daemon startup,
 transport lifecycle, and raw HubRPC messages in both directions. The
-authentication preamble is intentionally excluded. Request and response payloads
+`hubrpc::initialize` handshake, which carries the token, is intentionally excluded. Request and response payloads
 may include evaluated expressions or source content.
 
 ## Launch configurations
@@ -207,14 +207,14 @@ For example, `client.contexts.list_contexts({ cwd: null })` and
 `client.heap.capture_heap_snapshot(params, { onMessage })` share the same
 connection; streamed calls retain their generated cancellation support.
 See [RPC contracts and code generation](../../docs/architecture/contracts.md) for ownership,
-regeneration, drift checks, and development links. The daemon still expects the one-line
-`{"hello":1,"token":"..."}` preamble before JSON-RPC traffic, so the extension
-writes that preamble once and creates the NDJSON transport without LinkRPC's
-optional initialize handshake.
+regeneration, drift checks, and development links. The daemon listens on the LinkRPC
+endpoint URI recorded in its endpoint file (`npipe://./pipe/...` or `unix:/...`); the
+extension dials it and authenticates with the recorded token in LinkRPC's
+`hubrpc::initialize` handshake.
 
 The upstream NDJSON transport deliberately skips malformed JSON lines. Valid
 JSON-RPC traffic is traced through LinkRPC's public trace callback; the
-authentication preamble (and therefore its token) is not traced.
+initialize handshake (and therefore its token) is not traced.
 
 ## Daemon API gaps exposed by the prototype
 

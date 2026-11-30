@@ -76,7 +76,7 @@ fn default_namespace_agrees_with_generated_contract_and_keeps_state_location() {
         .join("dbgjs")
         .join("services")
         .join(&description.contract_fingerprint)
-        .join("service.json");
+        .join("endpoint.json");
     for _ in 0..500 {
         if state.exists() {
             break;
@@ -135,8 +135,20 @@ fn default_namespace_agrees_with_generated_contract_and_keeps_state_location() {
     if let Err(error) = result {
         std::panic::resume_unwind(error);
     }
-    assert!(root.join("dbgjs").join("service.contexts.json").exists());
+    // Contexts persist next to the contract's endpoint file, not in the shared directory.
+    let contexts = state.with_extension("contexts.json");
+    assert!(contexts.exists());
+    assert!(!root.join("dbgjs").join("service.contexts.json").exists());
     assert!(!state.exists());
+
+    // A contract without its own contexts file is seeded once from the shared file of older builds.
+    fs::rename(&contexts, root.join("dbgjs").join("service.contexts.json")).unwrap();
+    let listed = command(root, cli, &["--json", "context", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("namespace-test"));
+    assert!(contexts.exists());
+    let stop = command(root, cli, &["--json", "service", "stop"]);
+    assert!(stop.status.success(), "{stop:?}");
 }
 
 #[test]
@@ -161,13 +173,15 @@ fn discovery_reports_invalid_and_stale_records_without_credentials() {
     #[cfg(unix)]
     {
         use dbgjs::connection::transport::local_rpc::{
-            LocalServiceEndpoint, LocalTransportEndpoint,
+            LegacyTransportEndpoint, LocalServiceAddress, LocalServiceEndpoint,
         };
         let stale = root.join("stale.json");
         let endpoint = LocalServiceEndpoint {
             process_id: 42,
-            transport: LocalTransportEndpoint::UnixSocket {
-                path: root.join("missing.sock"),
+            address: LocalServiceAddress::Legacy {
+                transport: LegacyTransportEndpoint::UnixSocket {
+                    path: root.join("missing.sock"),
+                },
             },
             token: "do-not-print-this-token".into(),
             description: None,

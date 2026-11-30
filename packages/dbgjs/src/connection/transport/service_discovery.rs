@@ -7,9 +7,12 @@ use linkrpc::prelude::{DirectoryListParams, DirectoryServiceClient};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
+use linkrpc::prelude::LinkRpcConnection;
+use linkrpc_tokio::ndjson::{NdjsonTransport, Preamble};
+
 use super::local_rpc::{
-    LocalRpcError, LocalServiceEndpoint, default_service_directory, open_endpoint_connection,
-    read_endpoint,
+    LegacyTransportEndpoint, LocalRpcError, LocalServiceAddress, LocalServiceEndpoint,
+    default_service_directory, open_connection, read_endpoint,
 };
 use crate::api::service_api::{self, DbgServiceClient, ServiceDescription, ServiceInterface};
 
@@ -44,7 +47,9 @@ pub async fn list_services(
             for entry in entries {
                 let entry = entry?;
                 if entry.file_type()?.is_dir() {
+                    // `service.json` of older builds, `endpoint.json` of current ones.
                     paths.insert(entry.path().join("service.json"));
+                    paths.insert(entry.path().join("endpoint.json"));
                 }
             }
         }
@@ -94,10 +99,15 @@ pub async fn list_services(
                 Some("Service discovery probe timed out".into()),
             ),
         };
+        let legacy = matches!(endpoint.address, LocalServiceAddress::Legacy { .. });
+        let error = error.or_else(|| {
+            legacy.then(|| "legacy transport of an older build; this build cannot use it".to_owned())
+        });
         services.push(DiscoveredService {
             state_file: path,
             status,
             compatible: status == ServiceStatus::Running
+                && !legacy
                 && description.as_ref().is_some_and(|description| {
                     description.contract_fingerprint == expected_fingerprint
                 }),
@@ -121,7 +131,14 @@ pub async fn list_available_services() -> Result<Vec<DiscoveredService>, LocalRp
 async fn probe_service(
     endpoint: &LocalServiceEndpoint,
 ) -> Result<ServiceDescription, LocalRpcError> {
-    let connection = open_endpoint_connection(endpoint).await?;
+    let connection = match &endpoint.address {
+        LocalServiceAddress::Endpoint { endpoint: uri } => {
+            open_connection(uri, Some(endpoint.token.clone())).await?
+        }
+        LocalServiceAddress::Legacy { transport } => {
+            open_legacy_connection(transport, &endpoint.token).await?
+        }
+    };
     let probe = async {
         let directory = DirectoryServiceClient::new(connection.clone());
         let mut cursor = None;
@@ -208,6 +225,30 @@ async fn probe_service(
     }
 }
 
+/// Older builds accept a token preamble instead of the `hubrpc::initialize` handshake. Discovery
+/// still probes them, read-only, so `service list` reports them.
+async fn open_legacy_connection(
+    transport: &LegacyTransportEndpoint,
+    token: &str,
+) -> Result<LinkRpcConnection, LocalRpcError> {
+    let transport = match transport {
+        #[cfg(windows)]
+        LegacyTransportEndpoint::NamedPipe { pipe_name } => NdjsonTransport::from_stream(
+            tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name)?,
+        ),
+        #[cfg(unix)]
+        LegacyTransportEndpoint::UnixSocket { path } => {
+            NdjsonTransport::from_stream(tokio::net::UnixStream::connect(path).await?)
+        }
+        #[allow(unreachable_patterns)]
+        _ => return Err(LocalRpcError::UnsupportedPlatform),
+    };
+    transport
+        .write_preamble(&Preamble::new(Some(token.to_owned())))
+        .await?;
+    Ok(LinkRpcConnection::new(Box::new(transport)))
+}
+
 pub fn check_startup_policy(
     services: &[DiscoveredService],
     state_file: &Path,
@@ -260,7 +301,6 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use linkrpc::prelude::{CallCtx, JsonRpcError, link_rpc_interface};
-    use tokio::sync::watch;
 
     #[cfg(unix)]
     #[link_rpc_interface(id = "dev.dbgjs.cdp-debugger")]
@@ -324,7 +364,8 @@ mod tests {
         assert!(check_startup_policy(&services[..1], Path::new("different.json"), true).is_ok());
     }
 
-    #[tokio::test]
+    // The service shares the runtime; give it its own threads, as in production.
+    #[tokio::test(flavor = "multi_thread")]
     async fn discovery_probes_live_services_and_never_lists_tokens() {
         let directory = tempfile::tempdir().unwrap();
         let description = service_api::service_description();
@@ -332,11 +373,10 @@ mod tests {
             .path()
             .join("services")
             .join(&description.contract_fingerprint)
-            .join("service.json");
-        let (shutdown, receiver) = watch::channel(false);
+            .join("endpoint.json");
         let server_path = state_file.clone();
         let server = tokio::spawn(async move {
-            serve_local(&server_path, shutdown, receiver).await.unwrap();
+            serve_local(&server_path).await.unwrap();
         });
         let client = timeout(Duration::from_secs(5), async {
             loop {
@@ -395,11 +435,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    // The service shares the runtime; give it its own threads, as in production.
+    #[tokio::test(flavor = "multi_thread")]
     async fn legacy_services_are_discovered_without_shutting_them_down() {
-        use super::super::local_rpc::{LocalTransportEndpoint, ensure_service};
-        use linkrpc::prelude::{LinkRpcConnection, RegisterOptions};
-        use linkrpc_tokio::ndjson::NdjsonTransport;
+        use super::super::local_rpc::ensure_service;
+        use linkrpc::prelude::RegisterOptions;
         use std::sync::Arc;
 
         let directory = tempfile::tempdir().unwrap();
@@ -407,7 +447,9 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let endpoint = LocalServiceEndpoint {
             process_id: std::process::id(),
-            transport: LocalTransportEndpoint::UnixSocket { path: socket },
+            address: LocalServiceAddress::Legacy {
+                transport: LegacyTransportEndpoint::UnixSocket { path: socket },
+            },
             token: "legacy-test-token".into(),
             description: None,
         };
@@ -440,7 +482,7 @@ mod tests {
             .path()
             .join("services")
             .join(&description.contract_fingerprint)
-            .join("service.json");
+            .join("endpoint.json");
         let services = list_services(directory.path(), None, &description.contract_fingerprint)
             .await
             .unwrap();
@@ -455,14 +497,11 @@ mod tests {
         assert!(!current_state.exists());
         assert!(matches!(
             ensure_service(&directory.path().join("service.json")).await,
-            Err(LocalRpcError::InterfaceHashMismatch { .. })
+            Err(LocalRpcError::LegacyEndpoint)
         ));
-        let (shutdown, receiver) = watch::channel(false);
         let current_path = current_state.clone();
         let current_server = tokio::spawn(async move {
-            serve_local(&current_path, shutdown, receiver)
-                .await
-                .unwrap();
+            serve_local(&current_path).await.unwrap();
         });
         let client = timeout(Duration::from_secs(5), async {
             loop {
