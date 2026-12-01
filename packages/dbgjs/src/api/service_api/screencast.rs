@@ -102,6 +102,8 @@ pub enum ScreencastInput {
     ResetViewport,
     Mouse(ScreencastMouseInput),
     Key(ScreencastKeyInput),
+    /// Inserts text at the focused element (`Input.insertText`), e.g. text pasted in the client.
+    InsertText { text: String },
 }
 
 /// `Input.dispatchMouseEvent`. `x`/`y` are in the frame's coordinate space (`deviceWidth` ×
