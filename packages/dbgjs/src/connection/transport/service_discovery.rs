@@ -157,7 +157,7 @@ async fn probe_service(
                     .items
                     .into_iter()
                     .filter(|item| {
-                        item.service_id.is_empty() && item.interface_id.starts_with("dev.dbgjs.")
+                        item.service_id.is_empty() && service_api::is_contract_interface(&item.interface_id)
                     })
                     .map(|item| ServiceInterface {
                         id: item.interface_id,

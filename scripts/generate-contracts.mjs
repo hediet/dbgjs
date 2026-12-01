@@ -24,6 +24,7 @@ const interfaces = [
 	["dev.dbgjs.browser-automation", "BrowserAutomationApi"],
 	["dev.dbgjs.screencast", "ScreencastApi"],
 	["dev.dbgjs.desktop", "DesktopApi"],
+	["linkrpc.desktop.page", "DesktopPageApi"],
 	["dev.dbgjs.coverage", "CoverageApi"],
 	["dev.dbgjs.cpu-profiler", "CpuProfilerApi"],
 	["dev.dbgjs.heap-profiler", "HeapProfilerApi"],
@@ -63,7 +64,7 @@ try {
 	]);
 	const bundle = JSON.parse(readFileSync(bundlePath, "utf8"));
 	const reflected = bundle.interfaceSchemas
-		.filter(schema => schema.id.startsWith("dev.dbgjs."))
+		.filter(schema => schema.id.startsWith("dev.dbgjs.") || schema.id.startsWith("linkrpc.desktop."))
 		.map(schema => schema.id).sort();
 	deepStrictEqual(
 		reflected,

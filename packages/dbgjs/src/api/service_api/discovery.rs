@@ -23,6 +23,12 @@ pub struct ServiceInterface {
     pub hash: String,
 }
 
+/// Whether a root interface belongs to the dbgjs service contract: its own `dev.dbgjs.*`
+/// interfaces and the generic interfaces it implements.
+pub fn is_contract_interface(id: &str) -> bool {
+    id.starts_with("dev.dbgjs.") || id == "linkrpc.desktop.page"
+}
+
 pub fn contract_fingerprint(interfaces: &[ServiceInterface]) -> String {
     let mut sorted = interfaces.to_vec();
     sorted.sort();

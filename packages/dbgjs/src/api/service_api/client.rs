@@ -62,6 +62,7 @@ service_bundle! {
     browser: browser_automation_api => BrowserAutomationApi, BrowserAutomationApiClient, BrowserAutomationApiServer;
     screencast: screencast_api => ScreencastApi, ScreencastApiClient, ScreencastApiServer;
     desktop: desktop_api => DesktopApi, DesktopApiClient, DesktopApiServer;
+    desktop_page: desktop_page_api => DesktopPageApi, DesktopPageApiClient, DesktopPageApiServer;
     coverage: coverage_api => CoverageApi, CoverageApiClient, CoverageApiServer;
     cpu: cpu_profiler_api => CpuProfilerApi, CpuProfilerApiClient, CpuProfilerApiServer;
     heap: heap_profiler_api => HeapProfilerApi, HeapProfilerApiClient, HeapProfilerApiServer;
