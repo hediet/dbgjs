@@ -16,6 +16,7 @@ async fn stdio_reflects_every_service_contract_and_exits_on_eof_without_persiste
     let listing = request(&mut child, &mut output, "hubrpc.directory::list", json!({})).await;
     let items = listing["items"].as_array().unwrap();
     let mut methods = std::collections::BTreeSet::new();
+    let mut generic = std::collections::BTreeMap::new();
     for definition in service_api::interfaces() {
         assert!(
             items
@@ -32,6 +33,11 @@ async fn stdio_reflects_every_service_contract_and_exits_on_eof_without_persiste
         let schema: linkrpc::prelude::LinkRpcInterfaceSchema =
             serde_json::from_value(reflected["schema"].clone()).unwrap();
         assert_eq!(schema, definition.to_schema());
+        // Generic interfaces (linkrpc.desktop.page) mirror dbgjs ones and share method names.
+        if !definition.id().starts_with("dev.dbgjs.") {
+            generic.insert(definition.id().to_owned(), schema.methods.keys().cloned().collect::<Vec<_>>());
+            continue;
+        }
         for method in schema.methods.keys() {
             assert!(
                 methods.insert(method.clone()),
@@ -40,6 +46,13 @@ async fn stdio_reflects_every_service_contract_and_exits_on_eof_without_persiste
         }
     }
     assert_eq!(methods.len(), 94);
+    assert_eq!(
+        generic,
+        std::collections::BTreeMap::from([(
+            "linkrpc.desktop.page".to_owned(),
+            vec!["attach".to_owned(), "info".to_owned(), "list".to_owned()],
+        )])
+    );
     assert!(methods.contains("find_similar_heap_strings"));
     assert!(methods.contains("screencast"));
     assert!(methods.contains("attach"));
