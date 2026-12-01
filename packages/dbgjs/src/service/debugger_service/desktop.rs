@@ -103,6 +103,14 @@ impl DebuggerService {
     async fn machine_context(&self, ctx: &CallCtx) -> Result<ContextSnapshot, JsonRpcError> {
         let _setup = MACHINE_CONTEXT_SETUP.lock().await;
         if let Ok(context) = ContextApi::get_context(self, ctx, MACHINE_CONTEXT.to_owned()).await {
+            if matches!(context.idle_timeout, IdleTimeout::Infinite) {
+                return ContextApi::set_context_idle_timeout(
+                    self,
+                    ctx,
+                    MACHINE_CONTEXT.to_owned(),
+                    IdleTimeout::After { milliseconds: MACHINE_IDLE_TIMEOUT_MS },
+                ).await;
+            }
             return Ok(context);
         }
         ContextApi::put_context(
@@ -230,7 +238,15 @@ fn machine_connection(root_pid: u32) -> ConnectionRef {
 }
 #[cfg(test)]
 mod tests {
-    use super::is_window;
+    use super::*;
+    use crate::connection::discovery::process_tree_source::ProcessTreeTargetSource;
+    use crate::connection::providers::raw_session_tests;
+    use crate::service::virtual_browser_root::VirtualBrowserRoot;
+    use futures_util::StreamExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, timeout};
+    use tokio_tungstenite::accept_async;
 
     #[test]
     fn windows_match_page_titles_ignoring_case_and_surrounding_whitespace() {
@@ -238,5 +254,119 @@ mod tests {
         assert!(is_window("page", "Grüße", "GRÜẞE"));
         assert!(!is_window("worker", "Agents", "Agents"));
         assert!(!is_window("page", "Agents 2", "Agents"));
+    }
+
+    #[tokio::test]
+    async fn machine_context_migrates_legacy_infinite_idle_timeout() {
+        let persistence = std::env::temp_dir().join(format!(
+            "dbgjs-machine-context-timeout-{}.json",
+            std::process::id()
+        ));
+        let mut state = ServiceState::default();
+        super::super::tests::insert_context_with_targets(&mut state, MACHINE_CONTEXT, []);
+        let service = super::super::tests::service_with_state(persistence.clone(), state);
+
+        let snapshot = service.machine_context(&CallCtx::default()).await.unwrap();
+        assert_eq!(
+            snapshot.idle_timeout,
+            IdleTimeout::After {
+                milliseconds: MACHINE_IDLE_TIMEOUT_MS,
+            }
+        );
+        let _ = std::fs::remove_file(persistence);
+    }
+
+    #[tokio::test]
+    async fn closing_browser_endpoint_transitions_machine_connection_out_of_connected() {
+        let root_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root_addr = root_listener.local_addr().unwrap();
+        let (root_release_tx, root_release_rx) = oneshot::channel::<()>();
+        let root_server = tokio::spawn(async move {
+            let (stream, _) = root_listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _ = root_release_rx.await;
+            let _ = socket.close(None).await;
+        });
+
+        let browser_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let browser_addr = browser_listener.local_addr().unwrap();
+        let (browser_close_tx, browser_close_rx) = oneshot::channel::<()>();
+        let browser_server = tokio::spawn(async move {
+            let (stream, _) = browser_listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _ = browser_close_rx.await;
+            let _ = socket.close(None).await;
+            let _ = socket.next().await;
+        });
+
+        let (source, events) = ProcessTreeTargetSource::start_for_test(
+            34128,
+            &format!("ws://{root_addr}"),
+            Some(&format!("ws://{browser_addr}/devtools/browser/test")),
+        )
+        .await
+        .unwrap();
+        let virtual_root = VirtualBrowserRoot::start(source, events).unwrap();
+        let runtime = raw_session_tests::runtime_with_transport(1, virtual_root).await;
+
+        let mut state = ServiceState::default();
+        super::super::tests::insert_context_with_targets(
+            &mut state,
+            MACHINE_CONTEXT,
+            [("root-34128", 1, vec![])],
+        );
+        state.runtimes.insert(
+            (MACHINE_CONTEXT.to_owned(), "root-34128".to_owned()),
+            runtime.clone(),
+        );
+        let service = super::super::tests::service_with_state(PathBuf::from("unused"), state);
+        service.supervise_runtime(
+            MACHINE_CONTEXT.to_owned(),
+            "root-34128".to_owned(),
+            1,
+            1,
+            runtime,
+        );
+
+        let before = ContextApi::get_context(&service, &CallCtx::default(), MACHINE_CONTEXT.to_owned())
+            .await
+            .unwrap();
+        assert!(matches!(
+            before.connections[0].status,
+            ConnectionStatus::Connected { .. }
+        ));
+
+        let _ = browser_close_tx.send(());
+        let after = timeout(Duration::from_secs(2), async {
+            loop {
+                let snapshot =
+                    ContextApi::get_context(&service, &CallCtx::default(), MACHINE_CONTEXT.to_owned())
+                        .await
+                        .unwrap();
+                if !matches!(
+                    snapshot.connections[0].status,
+                    ConnectionStatus::Connected { .. }
+                ) {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("supervise_runtime must transition the connection out of Connected");
+
+        match &after.connections[0].status {
+            ConnectionStatus::Failed { message } => {
+                assert!(
+                    message.contains("browser CDP endpoint closed"),
+                    "unexpected failure message: {message}"
+                );
+            }
+            other => panic!("expected Failed status after browser endpoint closed, got {other:?}"),
+        }
+
+        let _ = root_release_tx.send(());
+        let _ = root_server.await;
+        let _ = browser_server.await;
     }
 }
