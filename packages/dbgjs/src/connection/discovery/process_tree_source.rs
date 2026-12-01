@@ -144,6 +144,57 @@ impl ProcessTreeTargetSource {
         Ok((source, receiver))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn start_for_test(
+        root_pid: u32,
+        root_endpoint_url: &str,
+        browser_endpoint_url: Option<&str>,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<TargetSourceEvent>), String> {
+        let root_transport = Arc::new(
+            CdpWebSocketTransport::connect(root_endpoint_url)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
+        let root_endpoint = TargetEndpoint::open(root_transport)?;
+        let browser_endpoint = if let Some(url) = browser_endpoint_url {
+            let transport = Arc::new(
+                CdpWebSocketTransport::connect(url)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
+            Some(TargetEndpoint::open(transport)?)
+        } else {
+            None
+        };
+        let (events, receiver) = mpsc::unbounded_channel();
+        Ok((
+            Arc::new(Self {
+                root_pid,
+                root_endpoint,
+                browser_endpoint,
+                bridge: Mutex::new(None),
+                control: Mutex::new(None),
+                events,
+                nodes: std::sync::Mutex::new(BTreeMap::new()),
+                renderers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                renderer_correlations: std::sync::Mutex::new(BTreeSet::new()),
+                native_target_aliases: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                nested_targets: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                supervised_targets: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+                debugger_targets: std::sync::Mutex::new(BTreeSet::new()),
+                attachments: Mutex::new(BTreeMap::new()),
+                attachment_guard: Mutex::new(()),
+                next_scan_id: AtomicU64::new(1),
+                scans: std::sync::Mutex::new(BTreeMap::new()),
+                activations: std::sync::Mutex::new(BTreeMap::new()),
+                discovering: AtomicBool::new(false),
+                discovery_change: Mutex::new(()),
+                tasks: std::sync::Mutex::new(Vec::new()),
+            }),
+            receiver,
+        ))
+    }
+
     fn track(&self, task: JoinHandle<()>) {
         self.tasks.lock().unwrap().push(task);
     }
@@ -976,12 +1027,16 @@ impl TargetSource for ProcessTreeTargetSource {
             if let Some(browser) = &self.browser_endpoint
                 && !renderer.waiting_for_debugger
             {
-                let targets = browser
-                    .client()
-                    .target()
-                    .get_targets(None)
-                    .await
-                    .map_err(|error| format!("browser target discovery failed: {error:?}"))?;
+                let targets = match browser.client().target().get_targets(None).await {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        let detail = match browser.close_reason().await {
+                            Some(reason) => format!("{reason} ({error:?})"),
+                            None => format!("{error:?}"),
+                        };
+                        return Err(format!("browser target discovery failed: {detail}"));
+                    }
+                };
                 let mappings = bridge
                     .resolve_browser_targets(browser_page_target_ids(targets.target_infos))
                     .await
@@ -1036,7 +1091,13 @@ impl TargetSource for ProcessTreeTargetSource {
     }
 
     async fn wait_closed(&self) -> String {
-        self.root_endpoint.wait_closed().await
+        match &self.browser_endpoint {
+            Some(browser) => tokio::select! {
+                reason = self.root_endpoint.wait_closed() => reason,
+                reason = browser.wait_closed() => format!("browser CDP endpoint closed: {reason}"),
+            },
+            None => self.root_endpoint.wait_closed().await,
+        }
     }
 
     async fn close(&self) {
@@ -1530,5 +1591,66 @@ mod tests {
         assert_eq!(target.snapshot.parent_id.as_deref(), Some("renderer-2"));
         assert_eq!(target.snapshot.opener_id.as_deref(), Some("renderer-1"));
         assert_eq!(target.primary_window_id, Some(7));
+    }
+
+    #[tokio::test]
+    async fn closing_browser_endpoint_closes_source_and_virtual_root_while_root_stays_open() {
+        use crate::connection::transport::cdp_transport::ManagedCdpTransport;
+        use crate::service::virtual_browser_root::VirtualBrowserRoot;
+        use futures_util::StreamExt;
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, timeout};
+        use tokio_tungstenite::accept_async;
+
+        let root_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root_addr = root_listener.local_addr().unwrap();
+        let (root_release_tx, root_release_rx) = oneshot::channel::<()>();
+        let root_server = tokio::spawn(async move {
+            let (stream, _) = root_listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _ = root_release_rx.await;
+            let _ = socket.close(None).await;
+        });
+
+        let browser_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let browser_addr = browser_listener.local_addr().unwrap();
+        let (browser_close_tx, browser_close_rx) = oneshot::channel::<()>();
+        let browser_server = tokio::spawn(async move {
+            let (stream, _) = browser_listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _ = browser_close_rx.await;
+            let _ = socket.close(None).await;
+            let _ = socket.next().await;
+        });
+
+        let (source, events) = ProcessTreeTargetSource::start_for_test(
+            34128,
+            &format!("ws://{root_addr}"),
+            Some(&format!("ws://{browser_addr}/devtools/browser/test")),
+        )
+        .await
+        .unwrap();
+        let virtual_root = VirtualBrowserRoot::start(source.clone(), events).unwrap();
+
+        assert!(
+            timeout(Duration::from_millis(50), virtual_root.wait_closed())
+                .await
+                .is_err(),
+            "virtual root must stay open while both root and browser endpoints are open"
+        );
+
+        let _ = browser_close_tx.send(());
+        let reason = timeout(Duration::from_secs(2), virtual_root.wait_closed())
+            .await
+            .expect("closing the browser endpoint must close the virtual root promptly");
+        assert!(
+            reason.contains("browser CDP endpoint closed"),
+            "unexpected close reason: {reason}"
+        );
+
+        virtual_root.close().await;
+        let _ = root_release_tx.send(());
+        let _ = root_server.await;
+        let _ = browser_server.await;
     }
 }
