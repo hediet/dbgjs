@@ -218,6 +218,7 @@ impl Session {
                 let key = self.mapper.key(down, keysym, scancode);
                 self.screencast(ScreencastInput::Key(key)).await;
             }
+            RfbInput::Paste { text } => self.screencast(ScreencastInput::InsertText { text }).await,
         }
     }
 
