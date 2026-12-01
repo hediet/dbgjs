@@ -5765,6 +5765,170 @@ namespace $contract16 {
 }
 export const hubrpcSchemasInterface: typeof $contract16.definition = $contract16.definition;
 
+namespace $contract17 {
+    const DesktopCloseReasonSchema = z.literal("closed");
+    
+    const DesktopAttachResultSchema = z.object({
+        reason: DesktopCloseReasonSchema,
+    });
+    
+    /**
+     * CSS viewport dimensions and the device pixel ratio to apply to them.
+     */
+    const DesktopViewportSchema = z.object({
+        devicePixelRatio: z.number(),
+        height: z.int(),
+        width: z.int(),
+    }).describe("CSS viewport dimensions and the device pixel ratio to apply to them.");
+    
+    const DesktopClientMessageSchema = z.discriminatedUnion("t", [
+        z.object({
+            data: z.string(),
+            t: z.literal("data"),
+        }),
+        z.object({
+            bytes: z.int(),
+            t: z.literal("credit"),
+        }),
+        z.object({
+            t: z.literal("viewport"),
+            viewport: DesktopViewportSchema,
+        }),
+    ]);
+    
+    /**
+     * How the page follows the client's viewport.
+     */
+    const DesktopLayoutSchema = z.union([
+        z.literal("fit").describe("The page keeps its own layout; the desktop is the page scaled down to fit the viewport."),
+        z.literal("resize").describe("The page is laid out at the viewport size and pixel ratio until the desktop closes."),
+    ]).describe("How the page follows the client's viewport.");
+    
+    const DesktopOptionsSchema = z.object({
+        layout: DesktopLayoutSchema.optional(),
+    });
+    
+    const DesktopPageEntrySchema = z.object({
+        /**
+         * More about the page, e.g. its URL.
+         */
+        detail: z.union([
+            z.string(),
+            z.null(),
+        ]).describe("More about the page, e.g. its URL.").optional(),
+        /**
+         * Where the page belongs, for grouping in a picker (e.g. an app or a browser window).
+         */
+        group: z.union([
+            z.string(),
+            z.null(),
+        ]).describe("Where the page belongs, for grouping in a picker (e.g. an app or a browser window).").optional(),
+        /**
+         * The page's reference, to pass to `info` and `attach` as it is.
+         */
+        target: z.unknown().describe("The page's reference, to pass to `info` and `attach` as it is."),
+        title: z.string(),
+    });
+    
+    const DesktopProtocolSchema = z.literal("rfb");
+    
+    const DesktopPageInfoSchema = z.object({
+        available: z.boolean(),
+        protocol: DesktopProtocolSchema,
+        /**
+         * The canonical reference of the page `target` resolved to.
+         */
+        target: z.unknown().describe("The canonical reference of the page `target` resolved to."),
+        title: z.string(),
+    });
+    
+    const DesktopPageListSchema = z.object({
+        pages: z.array(DesktopPageEntrySchema),
+    });
+    
+    const DesktopServerMessageSchema = z.discriminatedUnion("t", [
+        z.object({
+            t: z.literal("ready"),
+        }),
+        z.object({
+            data: z.string(),
+            t: z.literal("data"),
+        }),
+        z.object({
+            bytes: z.int(),
+            t: z.literal("credit"),
+        }),
+        z.object({
+            t: z.literal("visibility"),
+            visible: z.boolean(),
+        }),
+    ]);
+    
+    const wireSchema: LinkRpcInterfaceSchema = JSON.parse("{\"id\":\"linkrpc.desktop.page\",\"hash\":\"ecc5340865982685\",\"description\":\"A page served as a remote desktop (RFB, framed like `linkrpc.desktop.hub.v1`), independent of\\nthe service that provides it. Pages are named by provider-defined JSON references: clients\\npass them through from links or from `list` without interpreting them, so a viewer works with\\nevery provider (dbgjs, the secure browser service, ...).\",\"methods\":{\"attach\":{\"params\":{\"type\":\"object\",\"required\":[\"options\",\"target\"],\"properties\":{\"options\":{\"$ref\":\"#/components/schemas/DesktopOptions\"},\"target\":true},\"additionalProperties\":false},\"result\":{\"$ref\":\"#/components/schemas/DesktopAttachResult\"},\"clientStream\":{\"$ref\":\"#/components/schemas/DesktopClientMessage\"},\"serverStream\":{\"$ref\":\"#/components/schemas/DesktopServerMessage\"},\"description\":\"Serves the page as an RFB 3.8 desktop, with the same stream protocol as\\n`dev.dbgjs.desktop.attach`: `ready` before data, base64 data messages of at most 16384\\nbytes, 262144 bytes of initial credit per direction, the client's viewport over the\\nstream, and `visibility` when the browser hides or shows the page. Ends when the caller\\ncancels or ends its input stream.\"},\"info\":{\"params\":{\"type\":\"object\",\"required\":[\"target\"],\"properties\":{\"target\":true},\"additionalProperties\":false},\"result\":{\"$ref\":\"#/components/schemas/DesktopPageInfo\"},\"description\":\"The page's title and the canonical reference `target` resolved to, which keeps naming the\\nsame page (e.g. a title reference resolves to the page's IDs).\"},\"list\":{\"params\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"result\":{\"$ref\":\"#/components/schemas/DesktopPageList\"},\"description\":\"The pages the provider can show, with their references. A provider that cannot enumerate\\nits pages fails with `METHOD_NOT_FOUND`; clients then ask for a reference instead.\"}},\"components\":{\"schemas\":{\"DesktopAttachResult\":{\"type\":\"object\",\"required\":[\"reason\"],\"properties\":{\"reason\":{\"$ref\":\"#/components/schemas/DesktopCloseReason\"}},\"additionalProperties\":false},\"DesktopClientMessage\":{\"oneOf\":[{\"type\":\"object\",\"required\":[\"data\",\"t\"],\"properties\":{\"data\":{\"type\":\"string\"},\"t\":{\"type\":\"string\",\"const\":\"data\"}},\"additionalProperties\":false},{\"type\":\"object\",\"required\":[\"bytes\",\"t\"],\"properties\":{\"bytes\":{\"type\":\"integer\"},\"t\":{\"type\":\"string\",\"const\":\"credit\"}},\"additionalProperties\":false},{\"type\":\"object\",\"required\":[\"t\",\"viewport\"],\"properties\":{\"t\":{\"type\":\"string\",\"const\":\"viewport\"},\"viewport\":{\"$ref\":\"#/components/schemas/DesktopViewport\"}},\"additionalProperties\":false}],\"discriminator\":{\"propertyName\":\"t\"}},\"DesktopCloseReason\":{\"type\":\"string\",\"const\":\"closed\"},\"DesktopLayout\":{\"description\":\"How the page follows the client's viewport.\",\"oneOf\":[{\"description\":\"The page keeps its own layout; the desktop is the page scaled down to fit the viewport.\",\"type\":\"string\",\"const\":\"fit\"},{\"description\":\"The page is laid out at the viewport size and pixel ratio until the desktop closes.\",\"type\":\"string\",\"const\":\"resize\"}]},\"DesktopOptions\":{\"type\":\"object\",\"properties\":{\"layout\":{\"$ref\":\"#/components/schemas/DesktopLayout\"}},\"additionalProperties\":false},\"DesktopPageEntry\":{\"type\":\"object\",\"required\":[\"target\",\"title\"],\"properties\":{\"detail\":{\"description\":\"More about the page, e.g. its URL.\",\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"group\":{\"description\":\"Where the page belongs, for grouping in a picker (e.g. an app or a browser window).\",\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"target\":{\"description\":\"The page's reference, to pass to `info` and `attach` as it is.\"},\"title\":{\"type\":\"string\"}},\"additionalProperties\":false},\"DesktopPageInfo\":{\"type\":\"object\",\"required\":[\"available\",\"protocol\",\"target\",\"title\"],\"properties\":{\"available\":{\"type\":\"boolean\"},\"protocol\":{\"$ref\":\"#/components/schemas/DesktopProtocol\"},\"target\":{\"description\":\"The canonical reference of the page `target` resolved to.\"},\"title\":{\"type\":\"string\"}},\"additionalProperties\":false},\"DesktopPageList\":{\"type\":\"object\",\"required\":[\"pages\"],\"properties\":{\"pages\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/DesktopPageEntry\"}}},\"additionalProperties\":false},\"DesktopProtocol\":{\"type\":\"string\",\"const\":\"rfb\"},\"DesktopServerMessage\":{\"oneOf\":[{\"type\":\"object\",\"required\":[\"t\"],\"properties\":{\"t\":{\"type\":\"string\",\"const\":\"ready\"}},\"additionalProperties\":false},{\"type\":\"object\",\"required\":[\"data\",\"t\"],\"properties\":{\"data\":{\"type\":\"string\"},\"t\":{\"type\":\"string\",\"const\":\"data\"}},\"additionalProperties\":false},{\"type\":\"object\",\"required\":[\"bytes\",\"t\"],\"properties\":{\"bytes\":{\"type\":\"integer\"},\"t\":{\"type\":\"string\",\"const\":\"credit\"}},\"additionalProperties\":false},{\"type\":\"object\",\"required\":[\"t\",\"visible\"],\"properties\":{\"t\":{\"type\":\"string\",\"const\":\"visibility\"},\"visible\":{\"type\":\"boolean\"}},\"additionalProperties\":false}],\"discriminator\":{\"propertyName\":\"t\"}},\"DesktopViewport\":{\"description\":\"CSS viewport dimensions and the device pixel ratio to apply to them.\",\"type\":\"object\",\"required\":[\"devicePixelRatio\",\"height\",\"width\"],\"properties\":{\"devicePixelRatio\":{\"type\":\"number\"},\"height\":{\"type\":\"integer\"},\"width\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}");
+    
+    /**
+     * A page served as a remote desktop (RFB, framed like `linkrpc.desktop.hub.v1`), independent of
+     * the service that provides it. Pages are named by provider-defined JSON references: clients
+     * pass them through from links or from `list` without interpreting them, so a viewer works with
+     * every provider (dbgjs, the secure browser service, ...).
+     */
+    export const definition = new InterfaceDefinition(
+        {
+            id: "linkrpc.desktop.page",
+            description: "A page served as a remote desktop (RFB, framed like `linkrpc.desktop.hub.v1`), independent of\nthe service that provides it. Pages are named by provider-defined JSON references: clients\npass them through from links or from `list` without interpreting them, so a viewer works with\nevery provider (dbgjs, the secure browser service, ...).",
+            hash: "ecc5340865982685",
+        },
+        {
+            /**
+             * Serves the page as an RFB 3.8 desktop, with the same stream protocol as
+             * `dev.dbgjs.desktop.attach`: `ready` before data, base64 data messages of at most 16384
+             * bytes, 262144 bytes of initial credit per direction, the client's viewport over the
+             * stream, and `visibility` when the browser hides or shows the page. Ends when the caller
+             * cancels or ends its input stream.
+             */
+            attach: requestType(
+                z.object({
+                    options: DesktopOptionsSchema,
+                    target: z.unknown(),
+                }),
+                DesktopAttachResultSchema,
+                {
+                    description: "Serves the page as an RFB 3.8 desktop, with the same stream protocol as\n`dev.dbgjs.desktop.attach`: `ready` before data, base64 data messages of at most 16384\nbytes, 262144 bytes of initial credit per direction, the client's viewport over the\nstream, and `visibility` when the browser hides or shows the page. Ends when the caller\ncancels or ends its input stream.",
+                },
+            ).withStream({
+                client: DesktopClientMessageSchema,
+                server: DesktopServerMessageSchema,
+            }),
+            /**
+             * The page's title and the canonical reference `target` resolved to, which keeps naming the
+             * same page (e.g. a title reference resolves to the page's IDs).
+             */
+            info: requestType(
+                z.object({
+                    target: z.unknown(),
+                }),
+                DesktopPageInfoSchema,
+                {
+                    description: "The page's title and the canonical reference `target` resolved to, which keeps naming the\nsame page (e.g. a title reference resolves to the page's IDs).",
+                },
+            ),
+            /**
+             * The pages the provider can show, with their references. A provider that cannot enumerate
+             * its pages fails with `METHOD_NOT_FOUND`; clients then ask for a reference instead.
+             */
+            list: requestType(
+                z.object({}),
+                DesktopPageListSchema,
+                {
+                    description: "The pages the provider can show, with their references. A provider that cannot enumerate\nits pages fails with `METHOD_NOT_FOUND`; clients then ask for a reference instead.",
+                },
+            ),
+        },
+        { frozenSchema: wireSchema },
+    );
+}
+export const DesktopPageApi: typeof $contract17.definition = $contract17.definition;
+
 export const BrowserAutomationApiRoot: QualifiedInterfaceTarget<typeof BrowserAutomationApi> = interfaceTarget(BrowserAutomationApi, { serviceId: "" });
 export const CaptureApiRoot: QualifiedInterfaceTarget<typeof CaptureApi> = interfaceTarget(CaptureApi, { serviceId: "" });
 export const CdpAccessApiRoot: QualifiedInterfaceTarget<typeof CdpAccessApi> = interfaceTarget(CdpAccessApi, { serviceId: "" });
@@ -5782,5 +5946,6 @@ export const TargetDebuggerApiRoot: QualifiedInterfaceTarget<typeof TargetDebugg
 export const hubrpcDefaultsRoot: QualifiedInterfaceTarget<typeof hubrpcDefaultsInterface> = interfaceTarget(hubrpcDefaultsInterface, { serviceId: "" });
 export const hubrpcDirectoryRoot: QualifiedInterfaceTarget<typeof hubrpcDirectoryInterface> = interfaceTarget(hubrpcDirectoryInterface, { serviceId: "" });
 export const hubrpcSchemasRoot: QualifiedInterfaceTarget<typeof hubrpcSchemasInterface> = interfaceTarget(hubrpcSchemasInterface, { serviceId: "" });
+export const DesktopPageApiRoot: QualifiedInterfaceTarget<typeof DesktopPageApi> = interfaceTarget(DesktopPageApi, { serviceId: "" });
 
-export const serviceContractFingerprint = "7cd676a0df4dd2098f262e0a0b8e76751278f24b6d4287187faa258133340381";
+export const serviceContractFingerprint = "7226d04a39fb58b08738978d2102bbf2859ee0f4f57146ac55648ab24f461fa0";

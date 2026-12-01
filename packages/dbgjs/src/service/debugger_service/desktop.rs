@@ -130,7 +130,7 @@ impl DebuggerService {
 
     /// Resolves `target` to a target of the machine context, connecting its process tree if
     /// needed, and returns the resolved target and its title.
-    async fn machine_target(
+    pub(super) async fn machine_target(
         &self,
         ctx: &CallCtx,
         target: &MachineTargetRef,

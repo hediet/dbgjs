@@ -25,6 +25,8 @@ mod screencast;
 pub use screencast::*;
 mod desktop;
 pub use desktop::*;
+mod desktop_page;
+pub use desktop_page::*;
 mod coverage;
 pub use coverage::*;
 mod cpu_profiler;

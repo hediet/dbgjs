@@ -5,6 +5,7 @@ mod context;
 mod coverage;
 mod cpu_profiler;
 mod desktop;
+mod desktop_page;
 mod heap_profiler;
 mod relay;
 mod screencast;
