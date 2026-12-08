@@ -447,6 +447,7 @@ async fn dispatch_input<T: ScreencastTarget>(
                 });
                 ("Input.dispatchKeyEvent", params)
             }
+            ScreencastInput::InsertText { text } => ("Input.insertText", Ok(json!({ "text": text }))),
             ScreencastInput::FrameAck { .. }
             | ScreencastInput::Resize(_)
             | ScreencastInput::Viewport(_)

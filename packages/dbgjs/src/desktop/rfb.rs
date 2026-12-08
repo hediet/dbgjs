@@ -30,13 +30,15 @@ const SERVER_FRAMEBUFFER_UPDATE: u8 = 0;
 const SERVER_END_OF_CONTINUOUS_UPDATES: u8 = 150;
 
 /// Input decoded from the client, in framebuffer pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RfbInput {
     /// `buttons` is the RFB button mask: left 1, middle 2, right 4, wheel up/down/left/right
     /// 8/16/32/64.
     Pointer { buttons: u8, x: u16, y: u16 },
     /// `scancode` is the QEMU extended key event's XT scancode (extended keys as `0x80 | code`).
     Key { down: bool, keysym: u32, scancode: Option<u32> },
+    /// ClientCutText: the client pasted this text (ISO 8859-1 on the wire).
+    Paste { text: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,7 +295,14 @@ impl RfbServer {
                 if len > MAX_CUT_TEXT {
                     return Err(format!("RFB clipboard text of {len} bytes is too large"));
                 }
-                Ok(needs(8 + len).then_some(8 + len))
+                if !needs(8 + len) {
+                    return Ok(None);
+                }
+                let text: String = input[8..8 + len].iter().map(|&byte| char::from(byte)).collect();
+                if !text.is_empty() {
+                    inputs.push(RfbInput::Paste { text });
+                }
+                Ok(Some(8 + len))
             }
             150 => {
                 if !needs(10) {
@@ -687,6 +696,17 @@ mod tests {
             RfbInput::Key { down: true, keysym: 0x61, scancode: Some(0x1e) },
             RfbInput::Key { down: false, keysym: 0xff0d, scancode: None },
         ]);
+    }
+
+    #[test]
+    fn decodes_client_cut_text_as_latin1_paste_across_chunks() {
+        let mut server = RfbServer::new("page".into());
+        handshake(&mut server);
+        let mut messages = vec![6, 0, 0, 0, 0, 0, 0, 4, b'p', b'w', 0xe4, b'!'];
+        messages.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+        let (first, second) = messages.split_at(10);
+        assert_eq!(server.receive(first).unwrap(), vec![]);
+        assert_eq!(server.receive(second).unwrap(), vec![RfbInput::Paste { text: "pwä!".into() }]);
     }
 
     #[test]
